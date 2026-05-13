@@ -87,6 +87,8 @@ pub enum Error {
     QueueAddUsed(#[source] virtio_queue::Error),
     #[error("Failed creating an iterator over the queue")]
     QueueIterator(#[source] virtio_queue::Error),
+    #[error("Duplicated head index in the queue")]
+    QueueDuplicatedHeadIndex,
     #[error("Failed to update request status")]
     RequestStatus(#[source] GuestMemoryError),
     #[error("Failed to enable notification")]
@@ -215,7 +217,7 @@ impl BlockEpollHandler {
         Ok(())
     }
 
-    fn handle_queue_iterator_error(&mut self, err: &virtio_queue::Error) {
+    fn mark_needs_reset(&mut self, err: &dyn std::fmt::Debug) {
         // The guest submitted a corrupted VirtQ request, and the error
         // was logged during queue processing. We cannot just ignore the
         // error, as the guest could continue spamming the VMM with bad
@@ -225,7 +227,7 @@ impl BlockEpollHandler {
         // resets and reactivates the device.
 
         warn!(
-            "Corrupted request detected (virtqueue error: {err:?}). \
+            "Corrupted request detected ({err:?}). \
 Setting device status to 'NEEDS_RESET' and stopping processing queues until reset."
         );
 
@@ -236,6 +238,17 @@ Setting device status to 'NEEDS_RESET' and stopping processing queues until rese
         if let Err(e) = self.interrupt_cb.trigger(VirtioInterruptType::Config) {
             error!("Failed to signal config interrupt: {e:?}");
         }
+    }
+
+    // A spec-compliant driver never reuses a virtqueue head_index while the
+    // corresponding chain is still available (virtio 1.x §2.7.13.4).
+    // Double check the guest driver is behaving.
+    fn is_head_in_flight(
+        inflight: &VecDeque<(u16, Request)>,
+        batch: &[(u16, Request)],
+        head: u16,
+    ) -> bool {
+        batch.iter().any(|(h, _)| *h == head) || inflight.iter().any(|(h, _)| *h == head)
     }
 
     fn process_queue_submit(&mut self) -> Result<()> {
@@ -253,10 +266,19 @@ Setting device status to 'NEEDS_RESET' and stopping processing queues until rese
                     None => break,
                 },
                 Err(err) => {
-                    self.handle_queue_iterator_error(&err);
+                    self.mark_needs_reset(&err);
                     return Ok(());
                 }
             };
+
+            let head = desc_chain.head_index();
+            if Self::is_head_in_flight(&self.inflight_requests, &batch_inflight_requests, head) {
+                // Tracking both chains under one head would complete the wrong
+                // one and free a bounce buffer the kernel still targets.
+                self.mark_needs_reset(&Error::QueueDuplicatedHeadIndex);
+                return Ok(());
+            }
+
             let mut request = Request::parse(&mut desc_chain, self.access_platform.as_deref())
                 .map_err(Error::RequestParsing)?;
 
@@ -1731,6 +1753,27 @@ mod tests {
             .used_idx(mem.deref(), Ordering::Acquire)
             .unwrap();
         assert_eq!(used_idx.0, 2);
+    }
+
+    // GHSA-f47p-p25q-83rh: a guest that re-publishes a head still in flight
+    // must not get a second Request tracked under it.
+    #[test]
+    fn test_duplicate_inflight_head_needs_reset() {
+        let completions = Arc::new(Mutex::new(VecDeque::new()));
+        let mut handler = test_handler(&[3], completions, EventFd::new(EFD_NONBLOCK).unwrap());
+        let mem = handler.mem.memory();
+        // Descriptor 3: a lone 16-byte header, never reached by parsing.
+        mem.write_obj(0x10000u64, GuestAddress(DESC_TABLE_ADDR + 3 * 16)).unwrap();
+        mem.write_obj(16u32, GuestAddress(DESC_TABLE_ADDR + 3 * 16 + 8)).unwrap();
+        // Avail ring: ring[1] = 3 (ring[0] was the original chain), idx = 2.
+        mem.write_obj(3u16, GuestAddress(AVAIL_RING_ADDR + 4 + 2)).unwrap();
+        mem.write_obj(2u16, GuestAddress(AVAIL_RING_ADDR + 2)).unwrap();
+        drop(mem);
+
+        handler.process_queue_submit().unwrap();
+
+        assert!(handler.needs_reset());
+        assert_eq!(handler.inflight_requests.len(), 1);
     }
 
     #[test]
