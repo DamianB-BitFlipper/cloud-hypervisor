@@ -63,6 +63,19 @@ struct UffdHandler {
     stop_event: EventFd,
     result_rx: Receiver<Result<(), io::Error>>,
     handle: thread::JoinHandle<()>,
+    state: Arc<UffdServiceState>,
+    /// The snapshot file guest memory was restored from. A page the handler never
+    /// served still holds exactly these bytes.
+    source: File,
+    /// The restored ranges, in snapshot file order.
+    ranges: Vec<RestoredRange>,
+}
+
+/// One lazily restored guest memory range.
+struct RestoredRange {
+    gpa: u64,
+    length: u64,
+    page_size: u64,
 }
 
 struct UffdRange {
@@ -103,6 +116,81 @@ fn write_nonzero_pages(file: &File, offset: u64, data: &[u8]) -> io::Result<()> 
     Ok(())
 }
 
+/// Copies `[offset, offset + len)` of `source` to the same offset of `dest`, a file
+/// pre-sized with `set_len`. Only data extents are copied, so holes stay holes, and
+/// `copy_file_range` lets a reflink-capable filesystem share the extents instead of
+/// copying bytes. Falls back to reading and writing non-zero pages.
+fn copy_file_extents(source: &File, dest: &File, offset: u64, len: u64) -> io::Result<()> {
+    let end = offset + len;
+    let mut pos = offset;
+    while pos < end {
+        // SAFETY: lseek on a valid fd with valid arguments.
+        let data = unsafe { libc::lseek(source.as_raw_fd(), pos as i64, libc::SEEK_DATA) };
+        if data < 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENXIO) {
+                return Ok(()); // only a hole remains
+            }
+            return Err(err);
+        }
+        let data = data as u64;
+        if data >= end {
+            return Ok(());
+        }
+        // SAFETY: lseek on a valid fd with valid arguments.
+        let hole = unsafe { libc::lseek(source.as_raw_fd(), data as i64, libc::SEEK_HOLE) };
+        if hole < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let extent_end = (hole as u64).min(end);
+        copy_file_range_all(source, dest, data, extent_end - data)?;
+        pos = extent_end;
+    }
+    Ok(())
+}
+
+fn copy_file_range_all(source: &File, dest: &File, offset: u64, len: u64) -> io::Result<()> {
+    let mut done = 0;
+    while done < len {
+        let mut src_off = (offset + done) as libc::loff_t;
+        let mut dst_off = src_off;
+        // SAFETY: valid fds and offset pointers; the kernel bounds the copy by len.
+        let copied = unsafe {
+            libc::copy_file_range(
+                source.as_raw_fd(),
+                &mut src_off,
+                dest.as_raw_fd(),
+                &mut dst_off,
+                (len - done) as usize,
+                0,
+            )
+        };
+        if copied > 0 {
+            done += copied as u64;
+            continue;
+        }
+        let err = if copied == 0 {
+            io::Error::new(io::ErrorKind::UnexpectedEof, "copy_file_range reached EOF")
+        } else {
+            io::Error::last_os_error()
+        };
+        if !matches!(
+            err.raw_os_error(),
+            Some(libc::EXDEV | libc::EINVAL | libc::EOPNOTSUPP | libc::ENOSYS)
+        ) {
+            return Err(err);
+        }
+        let mut chunk = vec![0u8; SNAPSHOT_WRITE_CHUNK_SIZE];
+        while done < len {
+            let n = (len - done).min(chunk.len() as u64) as usize;
+            source.read_exact_at(&mut chunk[..n], offset + done)?;
+            write_nonzero_pages(dest, offset + done, &chunk[..n])?;
+            done += n as u64;
+        }
+    }
+    Ok(())
+}
+
 /// A fault whose seek+read+copy completed but took at least this long is
 /// logged: slow fault service serializes every other faulting guest thread
 /// behind it (the handler is single-threaded), so latency here is the
@@ -137,10 +225,13 @@ struct UffdServiceState {
     fault_file_offset: AtomicU64,
     pages_served: AtomicU64,
     done: AtomicBool,
+    /// One bit per restored page, in handler page order: set once the page has been
+    /// filled into guest memory.
+    served: Vec<AtomicU64>,
 }
 
 impl UffdServiceState {
-    fn new() -> Self {
+    fn new(total_pages: u64) -> Self {
         Self {
             epoch: Instant::now(),
             fault_started_ms: AtomicU64::new(0),
@@ -148,7 +239,18 @@ impl UffdServiceState {
             fault_file_offset: AtomicU64::new(0),
             pages_served: AtomicU64::new(0),
             done: AtomicBool::new(false),
+            served: (0..total_pages.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
         }
+    }
+
+    /// Records that `page` was filled, returning whether this is its first fill.
+    fn mark_served(&self, page: u64) -> bool {
+        let bit = 1 << (page % 64);
+        self.served[(page / 64) as usize].fetch_or(bit, Ordering::AcqRel) & bit == 0
+    }
+
+    fn is_served(&self, page: u64) -> bool {
+        self.served[(page / 64) as usize].load(Ordering::Acquire) & (1 << (page % 64)) != 0
     }
 
     fn now_ms(&self) -> u64 {
@@ -982,6 +1084,8 @@ impl MemoryManager {
         }
 
         let snapshot_file = File::open(file_path).map_err(Error::SnapshotOpen)?;
+        let source = snapshot_file.try_clone().map_err(Error::SnapshotOpen)?;
+        let mut restored_ranges = Vec::new();
 
         let uffd_fd = uffd::create(required_uffd_features).map_err(UffdError::Create)?;
 
@@ -1018,6 +1122,11 @@ impl MemoryManager {
                 .find_map(|zone| zone.backing_page_size_for_gpa(range.gpa))
                 .unwrap_or(base_page_size);
 
+            restored_ranges.push(RestoredRange {
+                gpa: range.gpa,
+                length: range.length,
+                page_size: range_page_size,
+            });
             handler_ranges.push(UffdRange {
                 host_addr,
                 length: range.length,
@@ -1040,7 +1149,11 @@ impl MemoryManager {
         let thread_exit_evt = exit_evt.try_clone().map_err(Error::EventFdFail)?;
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let (result_tx, result_rx) = mpsc::sync_channel(1);
-        let service_state = Arc::new(UffdServiceState::new());
+        let total_pages = handler_ranges
+            .iter()
+            .map(|r| r.length.div_ceil(r.page_size))
+            .sum();
+        let service_state = Arc::new(UffdServiceState::new(total_pages));
         let handler_state = service_state.clone();
         let handle = thread::Builder::new()
             .name("uffd-handler".to_string())
@@ -1085,7 +1198,7 @@ impl MemoryManager {
         // A fault stuck in service never returns to produce a completion
         // log, so only an independent watchdog can report it; while it is
         // stuck, every guest thread touching a cold page is blocked.
-        let watchdog_state = service_state;
+        let watchdog_state = service_state.clone();
         thread::Builder::new()
             .name("uffd-watchdog".to_string())
             .spawn(move || {
@@ -1128,6 +1241,9 @@ impl MemoryManager {
             stop_event,
             result_rx,
             handle,
+            state: service_state,
+            source,
+            ranges: restored_ranges,
         });
 
         info!("UFFD restore: demand-paged restore enabled");
@@ -1181,7 +1297,6 @@ impl MemoryManager {
 
         let total_pages: u64 = ranges.iter().map(|r| r.length.div_ceil(r.page_size)).sum();
         let mut pages_served: u64 = 0;
-        let mut page_ever_served = vec![false; total_pages as usize];
         let mut last_fault_completed: Option<Instant> = None;
 
         const EVENT_STOP: u64 = 0;
@@ -1300,7 +1415,7 @@ impl MemoryManager {
                 let page_addr = fault_addr & !(range.page_size - 1);
                 if page_addr >= range.host_addr && page_addr < range.host_addr + range.length {
                     let offset_in_range = page_addr - range.host_addr;
-                    let page_index = (range_first_page + offset_in_range / range.page_size) as usize;
+                    let page_index = range_first_page + offset_in_range / range.page_size;
                     let file_pos = range.file_offset + offset_in_range;
                     state.fault_file_offset.store(file_pos, Ordering::Relaxed);
 
@@ -1328,8 +1443,7 @@ impl MemoryManager {
                                 // A page the balloon discarded faults again; only its first
                                 // fill counts, or the handler exits with pages never served
                                 // and their next touch maps a zero page over guest memory.
-                                if !page_ever_served[page_index] {
-                                    page_ever_served[page_index] = true;
+                                if state.mark_served(page_index) {
                                     pages_served += 1;
                                     state.pages_served.store(pages_served, Ordering::Relaxed);
                                 }
@@ -3235,21 +3349,73 @@ impl Transportable for MemoryManager {
             .set_len(total_length)
             .map_err(|e| MigratableError::MigrateSend(e.into()))?;
 
+        // A lazily restored VM's never-served pages still hold the restore source's
+        // bytes, so they are copied from that file instead of being faulted in just
+        // to be written back out.
+        let lazy = self.uffd_handler.as_ref().filter(|handler| {
+            handler.ranges.len() == self.snapshot_memory_ranges.regions().len()
+                && handler
+                    .ranges
+                    .iter()
+                    .zip(self.snapshot_memory_ranges.regions())
+                    .all(|(restored, range)| {
+                        restored.gpa == range.gpa && restored.length == range.length
+                    })
+        });
+
         let mut chunk = vec![0u8; SNAPSHOT_WRITE_CHUNK_SIZE];
-        let mut file_offset: u64 = 0;
-        for range in self.snapshot_memory_ranges.regions() {
+        let mut write_from_guest = |gpa: u64, file_offset: u64, length: u64| {
             let mut offset: u64 = 0;
-            while offset < range.length {
-                let len = (range.length - offset).min(SNAPSHOT_WRITE_CHUNK_SIZE as u64) as usize;
-                guest_memory
-                    .read_slice(&mut chunk[..len], GuestAddress(range.gpa + offset))
-                    .map_err(|e| MigratableError::MigrateSend(e.into()))?;
-                write_nonzero_pages(&memory_file, file_offset + offset, &chunk[..len])
-                    .map_err(|e| MigratableError::MigrateSend(e.into()))?;
+            while offset < length {
+                let len = (length - offset).min(SNAPSHOT_WRITE_CHUNK_SIZE as u64) as usize;
+                guest_memory.read_slice(&mut chunk[..len], GuestAddress(gpa + offset))?;
+                write_nonzero_pages(&memory_file, file_offset + offset, &chunk[..len])?;
                 offset += len as u64;
             }
+            Ok::<(), anyhow::Error>(())
+        };
+
+        let Some(lazy) = lazy else {
+            let mut file_offset: u64 = 0;
+            for range in self.snapshot_memory_ranges.regions() {
+                write_from_guest(range.gpa, file_offset, range.length)
+                    .map_err(MigratableError::MigrateSend)?;
+                file_offset += range.length;
+            }
+            return Ok(());
+        };
+
+        let (mut from_guest, mut from_source) = (0u64, 0u64);
+        let mut file_offset: u64 = 0;
+        let mut first_page: u64 = 0;
+        for range in &lazy.ranges {
+            let pages = range.length.div_ceil(range.page_size);
+            let mut page = 0;
+            while page < pages {
+                let served = lazy.state.is_served(first_page + page);
+                let run_start = page;
+                while page < pages && lazy.state.is_served(first_page + page) == served {
+                    page += 1;
+                }
+                let offset = run_start * range.page_size;
+                let length = (page * range.page_size).min(range.length) - offset;
+                if served {
+                    write_from_guest(range.gpa + offset, file_offset + offset, length)
+                        .map_err(MigratableError::MigrateSend)?;
+                    from_guest += page - run_start;
+                } else {
+                    copy_file_extents(&lazy.source, &memory_file, file_offset + offset, length)
+                        .map_err(|e| MigratableError::MigrateSend(e.into()))?;
+                    from_source += page - run_start;
+                }
+            }
+            first_page += pages;
             file_offset += range.length;
         }
+        info!(
+            "Snapshot of lazily restored memory: {from_guest} pages from guest memory, \
+             {from_source} unchanged pages from the restore source"
+        );
         Ok(())
     }
 }
@@ -3362,5 +3528,48 @@ mod sparse_snapshot_tests {
             3 * PAGE as i64,
             "zero page after data must be a hole"
         );
+    }
+
+    #[test]
+    fn copy_file_extents_copies_data_and_keeps_holes() {
+        const PAGE: usize = SNAPSHOT_SPARSE_PAGE_SIZE;
+        // Source pages: data, hole, data, data, hole, data.
+        let source = TempFile::new().unwrap().into_file();
+        source.set_len(6 * PAGE as u64).unwrap();
+        for page in [0, 2, 3, 5] {
+            source.write_all_at(&[page as u8 + 1; PAGE], (page * PAGE) as u64).unwrap();
+        }
+        let dest = TempFile::new().unwrap().into_file();
+        dest.set_len(6 * PAGE as u64).unwrap();
+
+        // Copy pages 1..5: page 0 and 5 must stay untouched holes in dest.
+        copy_file_extents(&source, &dest, PAGE as u64, 4 * PAGE as u64).unwrap();
+
+        let mut read_back = vec![0xffu8; 6 * PAGE];
+        dest.read_exact_at(&mut read_back, 0).unwrap();
+        let mut want = vec![0u8; 6 * PAGE];
+        want[2 * PAGE..4 * PAGE].copy_from_slice(&{
+            let mut v = vec![3u8; PAGE];
+            v.extend(vec![4u8; PAGE]);
+            v
+        });
+        assert_eq!(read_back, want);
+
+        // SAFETY: lseek on a valid fd with valid arguments.
+        let first_data = unsafe { libc::lseek(dest.as_raw_fd(), 0, libc::SEEK_DATA) };
+        assert_eq!(first_data, 2 * PAGE as i64, "holes in the source stay holes");
+        // SAFETY: lseek on a valid fd with valid arguments.
+        let hole = unsafe { libc::lseek(dest.as_raw_fd(), 2 * PAGE as i64, libc::SEEK_HOLE) };
+        assert_eq!(hole, 4 * PAGE as i64, "nothing past the range is written");
+    }
+
+    #[test]
+    fn uffd_service_state_tracks_first_fill() {
+        let state = UffdServiceState::new(130);
+        assert!(!state.is_served(129));
+        assert!(state.mark_served(129));
+        assert!(!state.mark_served(129), "a refill is not a first fill");
+        assert!(state.is_served(129));
+        assert!(!state.is_served(128));
     }
 }

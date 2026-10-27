@@ -618,6 +618,8 @@ fn vmm_thread_rules(
         (libc::SYS_close, vec![]),
         (libc::SYS_close_range, vec![]),
         (libc::SYS_connect, vec![]),
+        // Snapshots copy a lazily restored VM's unchanged memory from its restore source.
+        (libc::SYS_copy_file_range, vec![]),
         (libc::SYS_dup, vec![]),
         (libc::SYS_epoll_create1, vec![]),
         (libc::SYS_epoll_ctl, vec![]),
