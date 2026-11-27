@@ -261,6 +261,11 @@ pub struct VmRemoveDeviceData {
 pub struct VmSnapshotConfig {
     /// The snapshot destination URL
     pub destination_url: String,
+    /// Write guest memory from a forked child so the VM can resume as soon as
+    /// the call returns. `memory-ranges.writing` marks the file incomplete and
+    /// `memory-ranges.failed` a failed write.
+    #[serde(default)]
+    pub background_memory: bool,
 }
 
 #[derive(Clone, Deserialize, Serialize, Debug)]
@@ -544,7 +549,7 @@ pub trait RequestHandler {
 
     fn vm_resume(&mut self) -> Result<(), VmError>;
 
-    fn vm_snapshot(&mut self, destination_url: &str) -> Result<(), VmError>;
+    fn vm_snapshot(&mut self, destination_url: &str, background_memory: bool) -> Result<(), VmError>;
 
     fn vm_incremental_snapshot_begin(
         &mut self,
@@ -1687,7 +1692,7 @@ impl ApiAction for VmSnapshot {
             info!("API request event: VmSnapshot {config:?}");
 
             let response = vmm
-                .vm_snapshot(&config.destination_url)
+                .vm_snapshot(&config.destination_url, config.background_memory)
                 .map_err(ApiError::VmSnapshot)
                 .map(|_| ApiResponsePayload::Empty);
 

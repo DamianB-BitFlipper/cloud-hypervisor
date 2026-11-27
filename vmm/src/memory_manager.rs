@@ -76,6 +76,8 @@ struct RestoredRange {
     gpa: u64,
     length: u64,
     page_size: u64,
+    /// Where the range starts in the restore source.
+    file_offset: u64,
 }
 
 struct UffdRange {
@@ -116,11 +118,18 @@ fn write_nonzero_pages(file: &File, offset: u64, data: &[u8]) -> io::Result<()> 
     Ok(())
 }
 
-/// Copies `[offset, offset + len)` of `source` to the same offset of `dest`, a file
+/// Copies `[offset, offset + len)` of `source` to `dest_offset` in `dest`, a file
 /// pre-sized with `set_len`. Only data extents are copied, so holes stay holes, and
 /// `copy_file_range` lets a reflink-capable filesystem share the extents instead of
 /// copying bytes. Falls back to reading and writing non-zero pages.
-fn copy_file_extents(source: &File, dest: &File, offset: u64, len: u64) -> io::Result<()> {
+fn copy_file_extents(
+    source: &File,
+    dest: &File,
+    offset: u64,
+    dest_offset: u64,
+    len: u64,
+    chunk: &mut [u8],
+) -> io::Result<()> {
     let end = offset + len;
     let mut pos = offset;
     while pos < end {
@@ -143,17 +152,24 @@ fn copy_file_extents(source: &File, dest: &File, offset: u64, len: u64) -> io::R
             return Err(io::Error::last_os_error());
         }
         let extent_end = (hole as u64).min(end);
-        copy_file_range_all(source, dest, data, extent_end - data)?;
+        copy_file_range_all(source, dest, data, dest_offset + (data - offset), extent_end - data, chunk)?;
         pos = extent_end;
     }
     Ok(())
 }
 
-fn copy_file_range_all(source: &File, dest: &File, offset: u64, len: u64) -> io::Result<()> {
+fn copy_file_range_all(
+    source: &File,
+    dest: &File,
+    offset: u64,
+    dest_offset: u64,
+    len: u64,
+    chunk: &mut [u8],
+) -> io::Result<()> {
     let mut done = 0;
     while done < len {
         let mut src_off = (offset + done) as libc::loff_t;
-        let mut dst_off = src_off;
+        let mut dst_off = (dest_offset + done) as libc::loff_t;
         // SAFETY: valid fds and offset pointers; the kernel bounds the copy by len.
         let copied = unsafe {
             libc::copy_file_range(
@@ -170,7 +186,7 @@ fn copy_file_range_all(source: &File, dest: &File, offset: u64, len: u64) -> io:
             continue;
         }
         let err = if copied == 0 {
-            io::Error::new(io::ErrorKind::UnexpectedEof, "copy_file_range reached EOF")
+            io::Error::from(io::ErrorKind::UnexpectedEof)
         } else {
             io::Error::last_os_error()
         };
@@ -180,11 +196,10 @@ fn copy_file_range_all(source: &File, dest: &File, offset: u64, len: u64) -> io:
         ) {
             return Err(err);
         }
-        let mut chunk = vec![0u8; SNAPSHOT_WRITE_CHUNK_SIZE];
         while done < len {
             let n = (len - done).min(chunk.len() as u64) as usize;
             source.read_exact_at(&mut chunk[..n], offset + done)?;
-            write_nonzero_pages(dest, offset + done, &chunk[..n])?;
+            write_nonzero_pages(dest, dest_offset + done, &chunk[..n])?;
             done += n as u64;
         }
     }
@@ -1126,6 +1141,7 @@ impl MemoryManager {
                 gpa: range.gpa,
                 length: range.length,
                 page_size: range_page_size,
+                file_offset,
             });
             handler_ranges.push(UffdRange {
                 host_addr,
@@ -3313,32 +3329,177 @@ impl Snapshottable for MemoryManager {
     }
 }
 
-impl Transportable for MemoryManager {
-    fn send(
-        &self,
-        _snapshot: &Snapshot,
-        destination_url: &str,
-    ) -> result::Result<(), MigratableError> {
-        if self.snapshot_memory_ranges.is_empty() {
-            return Ok(());
+/// Marks a memory snapshot a background writer is still filling; the writer
+/// removes it once `memory-ranges` is complete.
+pub const SNAPSHOT_WRITING_MARKER: &str = "memory-ranges.writing";
+/// Written when a background memory snapshot writer failed.
+pub const SNAPSHOT_FAILED_MARKER: &str = "memory-ranges.failed";
+
+/// Pages of a lazily restored VM the handler never served still hold exactly
+/// the restore source's bytes, so a snapshot copies them from there instead of
+/// faulting them in.
+struct LazySource<'a> {
+    ranges: &'a [RestoredRange],
+    state: &'a UffdServiceState,
+    source: &'a File,
+}
+
+impl LazySource<'_> {
+    /// The restored range that is exactly `[gpa, gpa + length)`, with the index of
+    /// its first page in the served bitmap.
+    fn find(&self, gpa: u64, length: u64) -> Option<(&RestoredRange, u64)> {
+        let mut first_page = 0;
+        for range in self.ranges {
+            if range.gpa == gpa && range.length == length {
+                return Some((range, first_page));
+            }
+            first_page += range.length.div_ceil(range.page_size);
         }
+        None
+    }
+}
 
-        let mut memory_file_path = url_to_path(destination_url)?;
-        memory_file_path.push(String::from(SNAPSHOT_FILENAME));
+/// Writes guest memory in `[gpa, gpa + length)` to `file` at `file_offset`
+/// straight from its mapping, leaving zero pages as holes. Async-signal-safe:
+/// no allocation, locking or logging, only `pwrite`.
+fn write_guest_range(
+    guest_memory: &GuestMemoryMmap,
+    file: &File,
+    gpa: u64,
+    file_offset: u64,
+    length: u64,
+) -> io::Result<()> {
+    let mut done = 0;
+    while done < length {
+        let (region, region_addr) = guest_memory
+            .to_region_addr(GuestAddress(gpa + done))
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let in_region = region.len() - region_addr.raw_value();
+        let len = (length - done)
+            .min(in_region)
+            .min(SNAPSHOT_WRITE_CHUNK_SIZE as u64) as usize;
+        let ptr = region
+            .get_host_address(region_addr)
+            .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        // SAFETY: `ptr..ptr + len` lies within this region's live mapping, which
+        // outlives the call; the snapshot is taken from a paused VM or a forked
+        // child that nothing else writes to.
+        let data = unsafe { std::slice::from_raw_parts(ptr as *const u8, len) };
+        write_nonzero_pages(file, file_offset + done, data)?;
+        done += len as u64;
+    }
+    Ok(())
+}
 
-        // Create the snapshot file for the entire memory
+/// Writes the memory snapshot of `ranges` into the pre-sized `memory_file` and
+/// returns how many pages came from guest memory and from the restore source.
+/// Async-signal-safe, so a forked child can run it: it reads guest memory from
+/// its mapping and issues only `pread`, `pwrite`, `lseek` and `copy_file_range`,
+/// into the caller's preallocated `chunk`.
+fn write_memory_snapshot(
+    memory_file: &File,
+    guest_memory: &GuestMemoryMmap,
+    ranges: &MemoryRangeTable,
+    lazy: Option<&LazySource<'_>>,
+    chunk: &mut [u8],
+) -> io::Result<(u64, u64)> {
+    let (mut from_guest, mut from_source) = (0u64, 0u64);
+    let mut file_offset: u64 = 0;
+    for range in ranges.regions() {
+        // Ranges the restore did not cover (hotplugged memory) are plain guest
+        // memory; restored ranges copy never-served pages from the source.
+        let Some((restored, first_page)) = lazy.and_then(|lazy| lazy.find(range.gpa, range.length)) else {
+            write_guest_range(guest_memory, memory_file, range.gpa, file_offset, range.length)?;
+            file_offset += range.length;
+            continue;
+        };
+        let lazy = lazy.unwrap();
+        let pages = restored.length.div_ceil(restored.page_size);
+        let mut page = 0;
+        while page < pages {
+            let served = lazy.state.is_served(first_page + page);
+            let run_start = page;
+            while page < pages && lazy.state.is_served(first_page + page) == served {
+                page += 1;
+            }
+            let offset = run_start * restored.page_size;
+            let length = (page * restored.page_size).min(restored.length) - offset;
+            if served {
+                write_guest_range(guest_memory, memory_file, restored.gpa + offset, file_offset + offset, length)?;
+                from_guest += page - run_start;
+            } else {
+                copy_file_extents(
+                    lazy.source,
+                    memory_file,
+                    restored.file_offset + offset,
+                    file_offset + offset,
+                    length,
+                    chunk,
+                )?;
+                from_source += page - run_start;
+            }
+        }
+        file_offset += range.length;
+    }
+    Ok((from_guest, from_source))
+}
+
+/// Waits for a background memory snapshot writer and records its failure.
+fn reap_snapshot_writer(pid: libc::pid_t, failed_path: PathBuf) {
+    let mut status: libc::c_int = 0;
+    loop {
+        // SAFETY: waits for our own child; `status` is a valid out pointer.
+        // __WALL: the child's exit signal is not SIGCHLD.
+        let ret = unsafe { libc::waitpid(pid, &mut status, libc::__WALL) };
+        if ret == pid {
+            break;
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EINTR) {
+            error!("Waiting for memory snapshot writer {pid} failed: {err}");
+            let _ = std::fs::write(&failed_path, format!("wait for writer {pid}: {err}"));
+            return;
+        }
+    }
+    if libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0 {
+        info!("Background memory snapshot writer {pid} finished");
+        return;
+    }
+    error!("Background memory snapshot writer {pid} failed with wait status {status}");
+    let _ = std::fs::write(&failed_path, format!("memory snapshot writer exited with wait status {status}"));
+}
+
+impl MemoryManager {
+    /// The restore source of a lazily restored VM whose ranges match this
+    /// snapshot's, if any.
+    /// The restore source for a lazily restored VM, when every restored range is
+    /// still exactly one snapshot range; otherwise reading guest memory faults
+    /// unserved pages in through the handler, which only works in this process.
+    fn lazy_source(&self) -> Option<LazySource<'_>> {
+        let handler = self.uffd_handler.as_ref()?;
+        let regions = self.snapshot_memory_ranges.regions();
+        let matches = handler.ranges.iter().all(|restored| {
+            regions
+                .iter()
+                .any(|range| range.gpa == restored.gpa && range.length == restored.length)
+        });
+        matches.then_some(LazySource {
+            ranges: &handler.ranges,
+            state: &handler.state,
+            source: &handler.source,
+        })
+    }
+
+    /// Creates the memory snapshot file sized for every range, so zero pages
+    /// stay holes and restore reads them back as zeros.
+    fn create_memory_snapshot_file(&self, destination_url: &str) -> result::Result<(File, PathBuf), MigratableError> {
+        let dir = url_to_path(destination_url)?;
         let memory_file = OpenOptions::new()
             .read(true)
             .write(true)
             .create_new(true)
-            .open(memory_file_path)
+            .open(dir.join(SNAPSHOT_FILENAME))
             .map_err(|e| MigratableError::MigrateSend(e.into()))?;
-
-        let guest_memory = self.guest_memory.memory();
-
-        // Size the file for every range up front and write only non-zero pages, so
-        // all-zero guest memory (including pages the balloon returned to the host)
-        // stays a hole. Restore reads holes back as zeros.
         let total_length: u64 = self
             .snapshot_memory_ranges
             .regions()
@@ -3348,74 +3509,105 @@ impl Transportable for MemoryManager {
         memory_file
             .set_len(total_length)
             .map_err(|e| MigratableError::MigrateSend(e.into()))?;
+        Ok((memory_file, dir))
+    }
 
-        // A lazily restored VM's never-served pages still hold the restore source's
-        // bytes, so they are copied from that file instead of being faulted in just
-        // to be written back out.
-        let lazy = self.uffd_handler.as_ref().filter(|handler| {
-            handler.ranges.len() == self.snapshot_memory_ranges.regions().len()
-                && handler
-                    .ranges
-                    .iter()
-                    .zip(self.snapshot_memory_ranges.regions())
-                    .all(|(restored, range)| {
-                        restored.gpa == range.gpa && restored.length == range.length
-                    })
-        });
-
-        let mut chunk = vec![0u8; SNAPSHOT_WRITE_CHUNK_SIZE];
-        let mut write_from_guest = |gpa: u64, file_offset: u64, length: u64| {
-            let mut offset: u64 = 0;
-            while offset < length {
-                let len = (length - offset).min(SNAPSHOT_WRITE_CHUNK_SIZE as u64) as usize;
-                guest_memory.read_slice(&mut chunk[..len], GuestAddress(gpa + offset))?;
-                write_nonzero_pages(&memory_file, file_offset + offset, &chunk[..len])?;
-                offset += len as u64;
-            }
-            Ok::<(), anyhow::Error>(())
-        };
-
-        let Some(lazy) = lazy else {
-            let mut file_offset: u64 = 0;
-            for range in self.snapshot_memory_ranges.regions() {
-                write_from_guest(range.gpa, file_offset, range.length)
-                    .map_err(MigratableError::MigrateSend)?;
-                file_offset += range.length;
-            }
+    /// Like `send`, but the memory is written by a forked child, so the VM can
+    /// resume as soon as this returns. The child sees guest memory exactly as it
+    /// was at the fork: the kernel copies a page on write, for as long as the
+    /// child runs. `memory-ranges.writing` exists until the file is complete;
+    /// `memory-ranges.failed` appears if the writer fails.
+    pub fn send_memory_in_background(&self, destination_url: &str) -> result::Result<(), MigratableError> {
+        if self.snapshot_memory_ranges.is_empty() {
             return Ok(());
-        };
-
-        let (mut from_guest, mut from_source) = (0u64, 0u64);
-        let mut file_offset: u64 = 0;
-        let mut first_page: u64 = 0;
-        for range in &lazy.ranges {
-            let pages = range.length.div_ceil(range.page_size);
-            let mut page = 0;
-            while page < pages {
-                let served = lazy.state.is_served(first_page + page);
-                let run_start = page;
-                while page < pages && lazy.state.is_served(first_page + page) == served {
-                    page += 1;
-                }
-                let offset = run_start * range.page_size;
-                let length = (page * range.page_size).min(range.length) - offset;
-                if served {
-                    write_from_guest(range.gpa + offset, file_offset + offset, length)
-                        .map_err(MigratableError::MigrateSend)?;
-                    from_guest += page - run_start;
-                } else {
-                    copy_file_extents(&lazy.source, &memory_file, file_offset + offset, length)
-                        .map_err(|e| MigratableError::MigrateSend(e.into()))?;
-                    from_source += page - run_start;
-                }
-            }
-            first_page += pages;
-            file_offset += range.length;
         }
-        info!(
-            "Snapshot of lazily restored memory: {from_guest} pages from guest memory, \
-             {from_source} unchanged pages from the restore source"
-        );
+        let lazy = self.lazy_source();
+        let guest_memory = self.guest_memory.memory();
+        let mut chunk = vec![0u8; SNAPSHOT_WRITE_CHUNK_SIZE];
+        let (memory_file, dir) = self.create_memory_snapshot_file(destination_url)?;
+        if self.uffd_handler.is_some() && lazy.is_none() {
+            // A forked child has no userfaultfd, so it would read never-served
+            // pages as zeros; only this process can fault them in.
+            warn!("Restored memory layout changed; writing the memory snapshot synchronously");
+            write_memory_snapshot(&memory_file, &guest_memory, &self.snapshot_memory_ranges, None, &mut chunk)
+                .map_err(|e| MigratableError::MigrateSend(e.into()))?;
+            return Ok(());
+        }
+        let writing_path = dir.join(SNAPSHOT_WRITING_MARKER);
+        File::create(&writing_path).map_err(|e| MigratableError::MigrateSend(e.into()))?;
+        let writing_cpath = ffi::CString::new(writing_path.as_os_str().as_encoded_bytes())
+            .map_err(|e| MigratableError::MigrateSend(e.into()))?;
+
+        // A raw clone() is fork() without libc's fork handlers, and is what the
+        // VMM thread's seccomp filter allows. Its exit signal is 0, not SIGCHLD:
+        // main() ignores SIGCHLD, so the kernel would reap a SIGCHLD child
+        // itself and leave the reaper nothing to wait for. The child of this
+        // multi-threaded process only runs async-signal-safe code: everything it
+        // needs was allocated above.
+        // SAFETY: plain fork semantics; the child never returns from this block.
+        let pid = unsafe { libc::syscall(libc::SYS_clone, 0 as libc::c_ulong, 0, 0, 0, 0) };
+        if pid == 0 {
+            let written = write_memory_snapshot(
+                &memory_file,
+                &guest_memory,
+                &self.snapshot_memory_ranges,
+                lazy.as_ref(),
+                &mut chunk,
+            );
+            // SAFETY: unlink and _exit are async-signal-safe; _exit skips
+            // destructors and atexit handlers that belong to the parent. glibc's
+            // unlink is the syscall each architecture's VMM filter allows
+            // (unlink on x86_64, unlinkat on aarch64).
+            unsafe {
+                if written.is_ok() && libc::unlink(writing_cpath.as_ptr()) == 0 {
+                    libc::_exit(0);
+                }
+                libc::_exit(1);
+            }
+        }
+        if pid < 0 {
+            let err = io::Error::last_os_error();
+            let _ = std::fs::remove_file(&writing_path);
+            return Err(MigratableError::MigrateSend(err.into()));
+        }
+        let pid = pid as libc::pid_t;
+        info!("Writing the memory snapshot from background process {pid}");
+        let failed_path = dir.join(SNAPSHOT_FAILED_MARKER);
+        thread::Builder::new()
+            .name("snapshot_writer_reaper".to_string())
+            .spawn(move || reap_snapshot_writer(pid, failed_path))
+            .map_err(|e| MigratableError::MigrateSend(e.into()))?;
+        Ok(())
+    }
+}
+
+impl Transportable for MemoryManager {
+    fn send(
+        &self,
+        _snapshot: &Snapshot,
+        destination_url: &str,
+    ) -> result::Result<(), MigratableError> {
+        if self.snapshot_memory_ranges.is_empty() {
+            return Ok(());
+        }
+        let (memory_file, _) = self.create_memory_snapshot_file(destination_url)?;
+        let guest_memory = self.guest_memory.memory();
+        let mut chunk = vec![0u8; SNAPSHOT_WRITE_CHUNK_SIZE];
+        let lazy = self.lazy_source();
+        let (from_guest, from_source) = write_memory_snapshot(
+            &memory_file,
+            &guest_memory,
+            &self.snapshot_memory_ranges,
+            lazy.as_ref(),
+            &mut chunk,
+        )
+        .map_err(|e| MigratableError::MigrateSend(e.into()))?;
+        if lazy.is_some() {
+            info!(
+                "Snapshot of lazily restored memory: {from_guest} pages from guest memory, \
+                 {from_source} unchanged pages from the restore source"
+            );
+        }
         Ok(())
     }
 }
@@ -3543,7 +3735,8 @@ mod sparse_snapshot_tests {
         dest.set_len(6 * PAGE as u64).unwrap();
 
         // Copy pages 1..5: page 0 and 5 must stay untouched holes in dest.
-        copy_file_extents(&source, &dest, PAGE as u64, 4 * PAGE as u64).unwrap();
+        let mut chunk = vec![0u8; SNAPSHOT_WRITE_CHUNK_SIZE];
+        copy_file_extents(&source, &dest, PAGE as u64, PAGE as u64, 4 * PAGE as u64, &mut chunk).unwrap();
 
         let mut read_back = vec![0xffu8; 6 * PAGE];
         dest.read_exact_at(&mut read_back, 0).unwrap();

@@ -3295,6 +3295,25 @@ impl Transportable for Vm {
 }
 
 impl Vm {
+    /// Like `send`, but guest memory is written by a forked child, so the VM can
+    /// resume once this returns; see `MemoryManager::send_memory_in_background`.
+    pub fn send_with_background_memory(
+        &self,
+        snapshot: &Snapshot,
+        destination_url: &str,
+    ) -> std::result::Result<(), MigratableError> {
+        self.send_snapshot_state(snapshot, destination_url)?;
+        if !snapshot.snapshots.contains_key(MEMORY_MANAGER_SNAPSHOT_ID) {
+            return Err(MigratableError::Restore(anyhow!(
+                "Missing memory manager snapshot"
+            )));
+        }
+        self.memory_manager
+            .lock()
+            .unwrap()
+            .send_memory_in_background(destination_url)
+    }
+
     /// Write config and device/vCPU state without writing a full RAM image.
     /// Incremental snapshotting stores RAM through its delta writer instead.
     pub fn send_snapshot_state(

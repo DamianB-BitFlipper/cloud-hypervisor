@@ -2091,7 +2091,11 @@ impl RequestHandler for Vmm {
         }
     }
 
-    fn vm_snapshot(&mut self, destination_url: &str) -> result::Result<(), VmError> {
+    fn vm_snapshot(
+        &mut self,
+        destination_url: &str,
+        background_memory: bool,
+    ) -> result::Result<(), VmError> {
         if self.incremental_snapshot.is_some() {
             return Err(incremental_snapshot_error(
                 "a full snapshot cannot run while an incremental capture is active",
@@ -2104,8 +2108,12 @@ impl RequestHandler for Vmm {
             vm.snapshot()
                 .map_err(VmError::Snapshot)
                 .and_then(|snapshot| {
-                    vm.send(&snapshot, destination_url)
-                        .map_err(VmError::SnapshotSend)
+                    if background_memory {
+                        vm.send_with_background_memory(&snapshot, destination_url)
+                    } else {
+                        vm.send(&snapshot, destination_url)
+                    }
+                    .map_err(VmError::SnapshotSend)
                 })
         } else {
             Err(VmError::VmNotRunning)
