@@ -10,7 +10,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read as _, Seek, SeekFrom};
 use std::ops::{BitAnd, Not, Sub};
 use std::os::fd::{AsFd, OwnedFd};
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, FileTypeExt};
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -3359,15 +3359,15 @@ impl LazySource<'_> {
     }
 }
 
-/// Writes guest memory in `[gpa, gpa + length)` to `file` at `file_offset`
-/// straight from its mapping, leaving zero pages as holes. Async-signal-safe:
-/// no allocation, locking or logging, only `pwrite`.
-fn write_guest_range(
+/// Calls `f(offset, data)` for each slice of guest memory in `[gpa, gpa + length)`,
+/// `offset` counting from `gpa`, slices at most `SNAPSHOT_WRITE_CHUNK_SIZE` long,
+/// read straight from the mapping. Async-signal-safe: no allocation, locking or
+/// logging.
+fn for_each_guest_slice(
     guest_memory: &GuestMemoryMmap,
-    file: &File,
     gpa: u64,
-    file_offset: u64,
     length: u64,
+    mut f: impl FnMut(u64, &[u8]) -> io::Result<()>,
 ) -> io::Result<()> {
     let mut done = 0;
     while done < length {
@@ -3385,10 +3385,80 @@ fn write_guest_range(
         // outlives the call; the snapshot is taken from a paused VM or a forked
         // child that nothing else writes to.
         let data = unsafe { std::slice::from_raw_parts(ptr as *const u8, len) };
-        write_nonzero_pages(file, file_offset + done, data)?;
+        f(done, data)?;
         done += len as u64;
     }
     Ok(())
+}
+
+/// Writes guest memory in `[gpa, gpa + length)` to `file` at `file_offset`
+/// straight from its mapping, leaving zero pages as holes. Async-signal-safe:
+/// no allocation, locking or logging, only `pwrite`.
+fn write_guest_range(
+    guest_memory: &GuestMemoryMmap,
+    file: &File,
+    gpa: u64,
+    file_offset: u64,
+    length: u64,
+) -> io::Result<()> {
+    for_each_guest_slice(guest_memory, gpa, length, |offset, data| {
+        write_nonzero_pages(file, file_offset + offset, data)
+    })
+}
+
+/// One run of a memory snapshot, at `file_offset` in the snapshot file layout.
+enum SnapshotPiece {
+    /// Guest memory at `gpa`.
+    Guest { gpa: u64, file_offset: u64, length: u64 },
+    /// Never-served pages of a lazily restored range, at `source_offset` in the
+    /// restore source.
+    Source { source_offset: u64, file_offset: u64, length: u64 },
+}
+
+/// Walks the memory snapshot of `ranges` in file order, handing each run to `f`,
+/// and returns how many pages come from guest memory and from the restore
+/// source. Async-signal-safe.
+fn walk_memory_snapshot(
+    ranges: &MemoryRangeTable,
+    lazy: Option<&LazySource<'_>>,
+    mut f: impl FnMut(SnapshotPiece) -> io::Result<()>,
+) -> io::Result<(u64, u64)> {
+    let (mut from_guest, mut from_source) = (0u64, 0u64);
+    let mut file_offset: u64 = 0;
+    for range in ranges.regions() {
+        // Ranges the restore did not cover (hotplugged memory) are plain guest
+        // memory; restored ranges copy never-served pages from the source.
+        let Some((restored, first_page)) = lazy.and_then(|lazy| lazy.find(range.gpa, range.length)) else {
+            f(SnapshotPiece::Guest { gpa: range.gpa, file_offset, length: range.length })?;
+            file_offset += range.length;
+            continue;
+        };
+        let state = lazy.unwrap().state;
+        let pages = restored.length.div_ceil(restored.page_size);
+        let mut page = 0;
+        while page < pages {
+            let served = state.is_served(first_page + page);
+            let run_start = page;
+            while page < pages && state.is_served(first_page + page) == served {
+                page += 1;
+            }
+            let offset = run_start * restored.page_size;
+            let length = (page * restored.page_size).min(restored.length) - offset;
+            if served {
+                f(SnapshotPiece::Guest { gpa: restored.gpa + offset, file_offset: file_offset + offset, length })?;
+                from_guest += page - run_start;
+            } else {
+                f(SnapshotPiece::Source {
+                    source_offset: restored.file_offset + offset,
+                    file_offset: file_offset + offset,
+                    length,
+                })?;
+                from_source += page - run_start;
+            }
+        }
+        file_offset += range.length;
+    }
+    Ok((from_guest, from_source))
 }
 
 /// Writes the memory snapshot of `ranges` into the pre-sized `memory_file` and
@@ -3403,45 +3473,111 @@ fn write_memory_snapshot(
     lazy: Option<&LazySource<'_>>,
     chunk: &mut [u8],
 ) -> io::Result<(u64, u64)> {
-    let (mut from_guest, mut from_source) = (0u64, 0u64);
-    let mut file_offset: u64 = 0;
-    for range in ranges.regions() {
-        // Ranges the restore did not cover (hotplugged memory) are plain guest
-        // memory; restored ranges copy never-served pages from the source.
-        let Some((restored, first_page)) = lazy.and_then(|lazy| lazy.find(range.gpa, range.length)) else {
-            write_guest_range(guest_memory, memory_file, range.gpa, file_offset, range.length)?;
-            file_offset += range.length;
-            continue;
-        };
-        let lazy = lazy.unwrap();
-        let pages = restored.length.div_ceil(restored.page_size);
-        let mut page = 0;
-        while page < pages {
-            let served = lazy.state.is_served(first_page + page);
-            let run_start = page;
-            while page < pages && lazy.state.is_served(first_page + page) == served {
-                page += 1;
-            }
-            let offset = run_start * restored.page_size;
-            let length = (page * restored.page_size).min(restored.length) - offset;
-            if served {
-                write_guest_range(guest_memory, memory_file, restored.gpa + offset, file_offset + offset, length)?;
-                from_guest += page - run_start;
-            } else {
-                copy_file_extents(
-                    lazy.source,
-                    memory_file,
-                    restored.file_offset + offset,
-                    file_offset + offset,
-                    length,
-                    chunk,
-                )?;
-                from_source += page - run_start;
-            }
+    walk_memory_snapshot(ranges, lazy, |piece| match piece {
+        SnapshotPiece::Guest { gpa, file_offset, length } => {
+            write_guest_range(guest_memory, memory_file, gpa, file_offset, length)
         }
-        file_offset += range.length;
+        SnapshotPiece::Source { source_offset, file_offset, length } => {
+            copy_file_extents(lazy.unwrap().source, memory_file, source_offset, file_offset, length, chunk)
+        }
+    })
+}
+
+/// Opens a memory stream: magic, version, then the snapshot file size.
+const STREAM_MAGIC: &[u8; 4] = b"CHMS";
+const STREAM_VERSION: u32 = 1;
+/// The offset of the frame that ends a memory stream; its length is 0.
+const STREAM_END_OFFSET: u64 = u64::MAX;
+
+/// Writes all of `buf` to `fd`, retrying interrupted and short writes.
+/// Async-signal-safe.
+fn write_all_fd(fd: RawFd, mut buf: &[u8]) -> io::Result<()> {
+    while !buf.is_empty() {
+        // SAFETY: `buf` is valid for `buf.len()` bytes.
+        let n = unsafe { libc::write(fd, buf.as_ptr() as *const libc::c_void, buf.len()) };
+        if n > 0 {
+            buf = &buf[n as usize..];
+            continue;
+        }
+        if n == 0 {
+            return Err(io::Error::from(io::ErrorKind::WriteZero));
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EINTR) {
+            return Err(err);
+        }
     }
-    Ok((from_guest, from_source))
+    Ok(())
+}
+
+/// Writes one frame header: the data's offset in the snapshot file and its length.
+fn write_frame_header(fd: RawFd, offset: u64, length: u64) -> io::Result<()> {
+    let mut header = [0u8; 16];
+    header[..8].copy_from_slice(&offset.to_le_bytes());
+    header[8..].copy_from_slice(&length.to_le_bytes());
+    write_all_fd(fd, &header)
+}
+
+/// Streams `data`, which sits at `offset` in the snapshot file, as frames of its
+/// non-zero page runs; zero pages are holes and send nothing.
+fn stream_nonzero_pages(fd: RawFd, offset: u64, data: &[u8]) -> io::Result<()> {
+    let emit = |start: usize, end: usize| -> io::Result<()> {
+        write_frame_header(fd, offset + start as u64, (end - start) as u64)?;
+        write_all_fd(fd, &data[start..end])
+    };
+    let mut run_start = None;
+    for (index, page) in data.chunks(SNAPSHOT_SPARSE_PAGE_SIZE).enumerate() {
+        let pos = index * SNAPSHOT_SPARSE_PAGE_SIZE;
+        if !is_zero(page) {
+            run_start.get_or_insert(pos);
+        } else if let Some(start) = run_start.take() {
+            emit(start, pos)?;
+        }
+    }
+    if let Some(start) = run_start {
+        emit(start, data.len())?;
+    }
+    Ok(())
+}
+
+/// Streams the memory snapshot of `ranges` to `fd` in the frame format: a
+/// header with the size of the equivalent `memory-ranges` file, one frame per
+/// run of non-zero data in increasing file order, then the end frame. Never
+/// served pages of a lazily restored range are read from the restore source into
+/// `chunk`. Async-signal-safe, so a forked child can run it: only `write` and
+/// `pread`.
+fn stream_memory_snapshot(
+    fd: RawFd,
+    guest_memory: &GuestMemoryMmap,
+    ranges: &MemoryRangeTable,
+    lazy: Option<&LazySource<'_>>,
+    chunk: &mut [u8],
+) -> io::Result<(u64, u64)> {
+    let total: u64 = ranges.regions().iter().map(|range| range.length).sum();
+    let mut header = [0u8; 16];
+    header[..4].copy_from_slice(STREAM_MAGIC);
+    header[4..8].copy_from_slice(&STREAM_VERSION.to_le_bytes());
+    header[8..].copy_from_slice(&total.to_le_bytes());
+    write_all_fd(fd, &header)?;
+    let counts = walk_memory_snapshot(ranges, lazy, |piece| match piece {
+        SnapshotPiece::Guest { gpa, file_offset, length } => {
+            for_each_guest_slice(guest_memory, gpa, length, |offset, data| {
+                stream_nonzero_pages(fd, file_offset + offset, data)
+            })
+        }
+        SnapshotPiece::Source { source_offset, file_offset, length } => {
+            let mut done = 0;
+            while done < length {
+                let n = (length - done).min(chunk.len() as u64) as usize;
+                lazy.unwrap().source.read_exact_at(&mut chunk[..n], source_offset + done)?;
+                stream_nonzero_pages(fd, file_offset + done, &chunk[..n])?;
+                done += n as u64;
+            }
+            Ok(())
+        }
+    })?;
+    write_frame_header(fd, STREAM_END_OFFSET, 0)?;
+    Ok(counts)
 }
 
 /// Waits for a background memory snapshot writer and records its failure.
@@ -3573,6 +3709,98 @@ impl MemoryManager {
         let pid = pid as libc::pid_t;
         info!("Writing the memory snapshot from background process {pid}");
         let failed_path = dir.join(SNAPSHOT_FAILED_MARKER);
+        thread::Builder::new()
+            .name("snapshot_writer_reaper".to_string())
+            .spawn(move || reap_snapshot_writer(pid, failed_path))
+            .map_err(|e| MigratableError::MigrateSend(e.into()))?;
+        Ok(())
+    }
+
+    /// Faults in every page of a lazily restored range the handler never
+    /// served, so guest memory alone holds the VM's memory.
+    fn fault_in_unserved(&self) {
+        let Some(handler) = self.uffd_handler.as_ref() else {
+            return;
+        };
+        let guest_memory = self.guest_memory.memory();
+        let mut page_index = 0;
+        for range in &handler.ranges {
+            let pages = range.length.div_ceil(range.page_size);
+            for page in 0..pages {
+                if !handler.state.is_served(page_index + page) {
+                    if let Ok(ptr) = guest_memory.get_host_address(GuestAddress(range.gpa + page * range.page_size)) {
+                        // SAFETY: a mapped guest page; the read faults it in
+                        // through the uffd handler.
+                        unsafe { std::ptr::read_volatile(ptr as *const u8) };
+                    }
+                }
+            }
+            page_index += pages;
+        }
+    }
+
+    /// Like `send_memory_in_background`, but the forked child streams memory
+    /// into the FIFO at `stream_path` (see `stream_memory_snapshot`) instead of
+    /// writing `memory-ranges`. The child opens the FIFO for writing, so it
+    /// waits for a reader. `<stream_path>.writing` exists until the stream ended;
+    /// `<stream_path>.failed` appears if the writer fails.
+    pub fn send_memory_stream(&self, stream_path: &str) -> result::Result<(), MigratableError> {
+        let send_err = |e: io::Error| MigratableError::MigrateSend(e.into());
+        let is_fifo = std::fs::metadata(stream_path)
+            .map_err(send_err)?
+            .file_type()
+            .is_fifo();
+        if !is_fifo {
+            return Err(MigratableError::MigrateSend(anyhow!("memory stream {stream_path} is not a FIFO")));
+        }
+        let lazy = self.lazy_source();
+        if self.uffd_handler.is_some() && lazy.is_none() {
+            // A forked child has no userfaultfd, so it would read never-served
+            // pages as zeros; only this process can fault them in.
+            warn!("Restored memory layout changed; faulting in unserved pages before streaming memory");
+            self.fault_in_unserved();
+        }
+        let guest_memory = self.guest_memory.memory();
+        let mut chunk = vec![0u8; SNAPSHOT_WRITE_CHUNK_SIZE];
+        let stream_cpath = ffi::CString::new(stream_path).map_err(|e| MigratableError::MigrateSend(e.into()))?;
+        let writing_path = PathBuf::from(format!("{stream_path}.writing"));
+        let writing_cpath = ffi::CString::new(writing_path.as_os_str().as_encoded_bytes())
+            .map_err(|e| MigratableError::MigrateSend(e.into()))?;
+        File::create(&writing_path).map_err(send_err)?;
+
+        // Forked as in `send_memory_in_background`. SIGPIPE is ignored (Rust's
+        // runtime default), so a reader that goes away fails the write with EPIPE.
+        // SAFETY: plain fork semantics; the child never returns from this block.
+        let pid = unsafe { libc::syscall(libc::SYS_clone, 0 as libc::c_ulong, 0, 0, 0, 0) };
+        if pid == 0 {
+            // SAFETY: open, close, unlink and _exit are async-signal-safe; the
+            // stream only writes and preads into buffers allocated above.
+            unsafe {
+                let fd = libc::open(stream_cpath.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+                if fd < 0 {
+                    libc::_exit(1);
+                }
+                let streamed = stream_memory_snapshot(
+                    fd,
+                    &guest_memory,
+                    &self.snapshot_memory_ranges,
+                    lazy.as_ref(),
+                    &mut chunk,
+                );
+                if streamed.is_ok() && libc::close(fd) == 0 && libc::unlink(writing_cpath.as_ptr()) == 0 {
+                    libc::_exit(0);
+                }
+                libc::_exit(1);
+            }
+        }
+        if pid < 0 {
+            let err = io::Error::last_os_error();
+            let _ = std::fs::remove_file(&writing_path);
+            return Err(send_err(err));
+        }
+        let pid = pid as libc::pid_t;
+        info!("Streaming the memory snapshot to {stream_path} from background process {pid}");
+        let failed_path = PathBuf::from(format!("{stream_path}.failed"));
         thread::Builder::new()
             .name("snapshot_writer_reaper".to_string())
             .spawn(move || reap_snapshot_writer(pid, failed_path))
@@ -3754,6 +3982,60 @@ mod sparse_snapshot_tests {
         // SAFETY: lseek on a valid fd with valid arguments.
         let hole = unsafe { libc::lseek(dest.as_raw_fd(), 2 * PAGE as i64, libc::SEEK_HOLE) };
         assert_eq!(hole, 4 * PAGE as i64, "nothing past the range is written");
+    }
+
+    #[test]
+    fn memory_stream_matches_the_file_writer() {
+        const PAGE: usize = SNAPSHOT_SPARSE_PAGE_SIZE;
+        let guest_memory = GuestMemoryMmap::from_ranges(&[
+            (GuestAddress(0), 8 * PAGE),
+            (GuestAddress(0x10_0000), 4 * PAGE),
+        ])
+        .unwrap();
+        guest_memory.write_slice(&[1u8; 2 * PAGE], GuestAddress(PAGE as u64)).unwrap();
+        guest_memory.write_slice(&[2u8; 10], GuestAddress((5 * PAGE + 7) as u64)).unwrap();
+        guest_memory.write_slice(&[3u8; PAGE], GuestAddress(0x10_0000)).unwrap();
+        let mut ranges = MemoryRangeTable::default();
+        ranges.push(MemoryRange { gpa: 0, length: 8 * PAGE as u64 });
+        ranges.push(MemoryRange { gpa: 0x10_0000, length: 4 * PAGE as u64 });
+        let total = 12 * PAGE;
+        let mut chunk = vec![0u8; SNAPSHOT_WRITE_CHUNK_SIZE];
+
+        let file = TempFile::new().unwrap().into_file();
+        file.set_len(total as u64).unwrap();
+        write_memory_snapshot(&file, &guest_memory, &ranges, None, &mut chunk).unwrap();
+        let mut want = vec![0u8; total];
+        file.read_exact_at(&mut want, 0).unwrap();
+
+        let mut stream = TempFile::new().unwrap().into_file();
+        stream_memory_snapshot(stream.as_raw_fd(), &guest_memory, &ranges, None, &mut chunk).unwrap();
+        let mut streamed = Vec::new();
+        stream.seek(SeekFrom::Start(0)).unwrap();
+        stream.read_to_end(&mut streamed).unwrap();
+        let mut bytes = &streamed[..];
+        let u64_at = |b: &[u8]| u64::from_le_bytes(b[..8].try_into().unwrap());
+        assert_eq!(&bytes[..4], STREAM_MAGIC);
+        assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), STREAM_VERSION);
+        assert_eq!(u64_at(&bytes[8..]), total as u64);
+        bytes = &bytes[16..];
+        let mut got = vec![0u8; total];
+        let mut frames = Vec::new();
+        loop {
+            let (offset, length) = (u64_at(bytes), u64_at(&bytes[8..]));
+            bytes = &bytes[16..];
+            if offset == STREAM_END_OFFSET {
+                assert_eq!(length, 0);
+                break;
+            }
+            let (offset, length) = (offset as usize, length as usize);
+            got[offset..offset + length].copy_from_slice(&bytes[..length]);
+            bytes = &bytes[length..];
+            frames.push((offset, length));
+        }
+        assert!(bytes.is_empty(), "nothing follows the end frame");
+        assert_eq!(got, want);
+        // Zero pages are holes: only the non-zero runs travel.
+        assert_eq!(frames, vec![(PAGE, 2 * PAGE), (5 * PAGE, PAGE), (8 * PAGE, PAGE)]);
     }
 
     #[test]

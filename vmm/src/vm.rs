@@ -3295,6 +3295,27 @@ impl Transportable for Vm {
 }
 
 impl Vm {
+    /// Like `send`, but a forked child streams guest memory into the FIFO at
+    /// `stream_path`, so the VM can resume once this returns; see
+    /// `MemoryManager::send_memory_stream`.
+    pub fn send_with_memory_stream(
+        &self,
+        snapshot: &Snapshot,
+        destination_url: &str,
+        stream_path: &str,
+    ) -> std::result::Result<(), MigratableError> {
+        self.send_snapshot_state(snapshot, destination_url)?;
+        if !snapshot.snapshots.contains_key(MEMORY_MANAGER_SNAPSHOT_ID) {
+            return Err(MigratableError::Restore(anyhow!(
+                "Missing memory manager snapshot"
+            )));
+        }
+        self.memory_manager
+            .lock()
+            .unwrap()
+            .send_memory_stream(stream_path)
+    }
+
     /// Like `send`, but guest memory is written by a forked child, so the VM can
     /// resume once this returns; see `MemoryManager::send_memory_in_background`.
     pub fn send_with_background_memory(

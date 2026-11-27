@@ -2095,6 +2095,7 @@ impl RequestHandler for Vmm {
         &mut self,
         destination_url: &str,
         background_memory: bool,
+        memory_stream: Option<&str>,
     ) -> result::Result<(), VmError> {
         if self.incremental_snapshot.is_some() {
             return Err(incremental_snapshot_error(
@@ -2108,7 +2109,9 @@ impl RequestHandler for Vmm {
             vm.snapshot()
                 .map_err(VmError::Snapshot)
                 .and_then(|snapshot| {
-                    if background_memory {
+                    if let Some(stream_path) = memory_stream {
+                        vm.send_with_memory_stream(&snapshot, destination_url, stream_path)
+                    } else if background_memory {
                         vm.send_with_background_memory(&snapshot, destination_url)
                     } else {
                         vm.send(&snapshot, destination_url)

@@ -266,6 +266,12 @@ pub struct VmSnapshotConfig {
     /// `memory-ranges.failed` a failed write.
     #[serde(default)]
     pub background_memory: bool,
+    /// Path of a FIFO a forked child streams guest memory into, instead of
+    /// writing `memory-ranges`; see `MemoryManager::send_memory_stream`.
+    /// `<memory_stream>.writing` marks the stream unfinished and
+    /// `<memory_stream>.failed` a failed write.
+    #[serde(default)]
+    pub memory_stream: Option<String>,
 }
 
 #[derive(Clone, Deserialize, Serialize, Debug)]
@@ -549,7 +555,12 @@ pub trait RequestHandler {
 
     fn vm_resume(&mut self) -> Result<(), VmError>;
 
-    fn vm_snapshot(&mut self, destination_url: &str, background_memory: bool) -> Result<(), VmError>;
+    fn vm_snapshot(
+        &mut self,
+        destination_url: &str,
+        background_memory: bool,
+        memory_stream: Option<&str>,
+    ) -> Result<(), VmError>;
 
     fn vm_incremental_snapshot_begin(
         &mut self,
@@ -1692,7 +1703,11 @@ impl ApiAction for VmSnapshot {
             info!("API request event: VmSnapshot {config:?}");
 
             let response = vmm
-                .vm_snapshot(&config.destination_url, config.background_memory)
+                .vm_snapshot(
+                    &config.destination_url,
+                    config.background_memory,
+                    config.memory_stream.as_deref(),
+                )
                 .map_err(ApiError::VmSnapshot)
                 .map(|_| ApiResponsePayload::Empty);
 
