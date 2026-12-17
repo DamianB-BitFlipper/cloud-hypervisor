@@ -14,7 +14,7 @@ use std::num::Wrapping;
 use std::ops::Deref;
 use std::os::unix::io::AsRawFd;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 use std::{io, result};
@@ -176,6 +176,11 @@ struct BlockEpollHandler {
     acked_features: u64,
     disable_sector0_writes: bool,
     device_status: Arc<AtomicU8>,
+    // Upper bound on draining in-flight requests before a pause is acknowledged.
+    quiesce_timeout: Duration,
+    // Requests this device left in flight when a pause drain timed out; shared
+    // with Block so the snapshot can refuse them.
+    undrained_requests: Arc<AtomicUsize>,
 }
 
 fn has_feature(features: u64, feature_flag: u64) -> bool {
@@ -820,7 +825,7 @@ impl EpollHelperHandler for BlockEpollHandler {
             self.queue_index
         );
 
-        let deadline = Instant::now() + PAUSE_QUIESCE_TIMEOUT;
+        let deadline = Instant::now() + self.quiesce_timeout;
         let mut events = [epoll::Event::new(epoll::Events::empty(), 0); 4];
 
         loop {
@@ -840,6 +845,11 @@ impl EpollHelperHandler for BlockEpollHandler {
             }
 
             if Instant::now() >= deadline {
+                // The pause is still acknowledged (see EpollHelper), so record
+                // the residue: a snapshot of this state would replay or drop
+                // these requests in every restored clone.
+                self.undrained_requests
+                    .fetch_add(self.inflight_requests.len(), Ordering::AcqRel);
                 return Err(EpollHelperError::HandleEvent(anyhow!(
                     "Timed out draining in-flight block requests before pause: \
                      {} request(s) still pending on queue {}",
@@ -986,6 +996,7 @@ pub struct Block {
     disable_sector0_writes: bool,
     lock_granularity_choice: LockGranularityChoice,
     device_status: Arc<AtomicU8>,
+    undrained_requests: Arc<AtomicUsize>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1149,6 +1160,7 @@ impl Block {
             disable_sector0_writes,
             lock_granularity_choice: lock_granularity,
             device_status: Arc::new(AtomicU8::new(0)),
+            undrained_requests: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -1266,6 +1278,12 @@ impl Block {
         );
     }
 
+    // Pause every queue; each pause measures its own drain residue.
+    fn pause_queues(&mut self) -> result::Result<(), MigratableError> {
+        self.undrained_requests.store(0, Ordering::Release);
+        self.common.pause()
+    }
+
     pub fn resize(&mut self, new_size: u64) -> Result<()> {
         if !new_size.is_multiple_of(SECTOR_SIZE) {
             return Err(Error::InvalidSize);
@@ -1277,7 +1295,7 @@ impl Block {
 
         let nsectors = new_size / SECTOR_SIZE;
 
-        self.common.pause().map_err(Error::PauseVcpus)?;
+        self.pause_queues().map_err(Error::PauseVcpus)?;
 
         self.disk_nsectors.store(nsectors, Ordering::SeqCst);
         self.config.capacity = nsectors;
@@ -1419,6 +1437,8 @@ impl VirtioDevice for Block {
                 acked_features: self.common.acked_features,
                 disable_sector0_writes: self.disable_sector0_writes,
                 device_status: self.device_status.clone(),
+                quiesce_timeout: PAUSE_QUIESCE_TIMEOUT,
+                undrained_requests: self.undrained_requests.clone(),
             };
 
             let paused = self.common.paused.clone();
@@ -1505,12 +1525,24 @@ impl VirtioDevice for Block {
 
 impl Pausable for Block {
     fn pause(&mut self) -> result::Result<(), MigratableError> {
-        self.common.pause()
+        self.pause_queues()
     }
 
     fn resume(&mut self) -> result::Result<(), MigratableError> {
         self.common.resume()
     }
+}
+
+// Refuse to snapshot a paused device whose drain left requests in flight: the
+// saved queue state and guest memory would not match the disk.
+fn ensure_drained(undrained_requests: usize) -> result::Result<(), MigratableError> {
+    if undrained_requests == 0 {
+        return Ok(());
+    }
+
+    Err(MigratableError::Snapshot(anyhow!(
+        "{undrained_requests} block request(s) were still in flight when the pause drain timed out"
+    )))
 }
 
 impl Snapshottable for Block {
@@ -1519,6 +1551,7 @@ impl Snapshottable for Block {
     }
 
     fn snapshot(&mut self) -> std::result::Result<Snapshot, MigratableError> {
+        ensure_drained(self.undrained_requests.load(Ordering::Acquire))?;
         Snapshot::new_from_state(&self.state())
     }
 }
@@ -1677,6 +1710,8 @@ mod tests {
             acked_features: 0,
             disable_sector0_writes: false,
             device_status: Arc::new(AtomicU8::new(0)),
+            quiesce_timeout: PAUSE_QUIESCE_TIMEOUT,
+            undrained_requests: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -1756,6 +1791,25 @@ mod tests {
             .used_idx(mem.deref(), Ordering::Acquire)
             .unwrap();
         assert_eq!(used_idx.0, 2);
+    }
+
+    #[test]
+    fn test_quiesce_timeout_blocks_snapshot() {
+        let completions = Arc::new(Mutex::new(VecDeque::from([(0u64, 512i32)])));
+        let notifier = EventFd::new(EFD_NONBLOCK).unwrap();
+        notifier.write(1).unwrap();
+        // Request 1 never completes, like a read stuck behind a stalled backend.
+        let mut handler = test_handler(&[0, 1], completions, notifier);
+        handler.quiesce_timeout = Duration::from_millis(200);
+        let mut helper = test_epoll_helper(&handler);
+
+        handler.quiesce(&mut helper).unwrap_err();
+
+        assert_eq!(handler.inflight_requests.len(), 1);
+        let undrained = handler.undrained_requests.load(Ordering::Acquire);
+        assert_eq!(undrained, 1);
+        assert!(matches!(ensure_drained(undrained), Err(MigratableError::Snapshot(_))));
+        ensure_drained(0).unwrap();
     }
 
     // GHSA-f47p-p25q-83rh: a guest that re-publishes a head still in flight
