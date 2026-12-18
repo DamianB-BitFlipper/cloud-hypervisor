@@ -3110,9 +3110,23 @@ enum PauseStage {
 }
 
 impl Vm {
-    /// Saves the guest kvm-clock while the vCPUs are parked.
+    /// Saves the guest TSC and kvm-clock while the vCPUs are parked, back to
+    /// back so both freeze at the same instant.
     #[cfg(target_arch = "x86_64")]
     fn save_guest_clocks(&self) -> std::result::Result<hypervisor::ClockData, MigratableError> {
+        // The host cannot set a TDX guest's TSC.
+        #[cfg(feature = "tdx")]
+        let save_tsc = !self.config.lock().unwrap().is_tdx_enabled();
+        #[cfg(not(feature = "tdx"))]
+        let save_tsc = true;
+        if save_tsc {
+            self.cpu_manager
+                .lock()
+                .unwrap()
+                .save_vcpus_tsc()
+                .map_err(|e| MigratableError::Pause(anyhow!("Could not save vCPU TSC: {e:?}")))?;
+        }
+
         let mut clock = self
             .vm
             .get_clock()
@@ -3138,6 +3152,11 @@ impl Vm {
             && let Err(e) = self.device_manager.lock().unwrap().resume()
         {
             failures.push(format!("resuming devices: {e:?}"));
+        }
+        // Only parked vCPUs can be locked without waiting on a running guest.
+        #[cfg(target_arch = "x86_64")]
+        if stage != PauseStage::VcpusParking {
+            self.cpu_manager.lock().unwrap().clear_vcpus_tsc();
         }
         if let Err(e) = self.cpu_manager.lock().unwrap().resume() {
             failures.push(format!("resuming vCPUs: {e:?}"));
@@ -3173,7 +3192,7 @@ impl Pausable for Vm {
         }
 
         // Saved before the devices drain, so drain time stays out of the guest
-        // clock.
+        // clocks.
         #[cfg(target_arch = "x86_64")]
         let clock = match self.save_guest_clocks() {
             Ok(clock) => clock,
@@ -3234,6 +3253,10 @@ impl Pausable for Vm {
         }
 
         self.device_manager.lock().unwrap().resume()?;
+        // Not earlier, so a failed resume is retried with the same saved TSCs,
+        // and not later: running vCPUs hold their locks.
+        #[cfg(target_arch = "x86_64")]
+        self.cpu_manager.lock().unwrap().clear_vcpus_tsc();
         self.cpu_manager.lock().unwrap().resume()?;
 
         // And we're back to the Running state.
