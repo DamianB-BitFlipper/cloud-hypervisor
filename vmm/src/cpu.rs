@@ -128,6 +128,10 @@ pub enum Error {
     #[error("Error re-basing vCPU TSC at resume")]
     VcpuSetTsc(#[source] hypervisor::HypervisorCpuError),
 
+    #[cfg(all(feature = "kvm", target_arch = "x86_64"))]
+    #[error("Error reading vCPU TSC at pause")]
+    VcpuGetTsc(#[source] hypervisor::HypervisorCpuError),
+
     #[error("Error spawning vCPU thread")]
     VcpuSpawn(#[source] io::Error),
 
@@ -500,6 +504,12 @@ pub struct Vcpu {
     #[cfg(target_arch = "aarch64")]
     mpidr: u64,
     saved_state: Option<CpuState>,
+    // Guest TSC (MSR_IA32_TSC) to write back at the next resume, taken from a
+    // restored snapshot or read at the last live pause. It is consumed by that
+    // resume: a stale value would rewind the guest TSC by everything the guest
+    // ran since it was taken.
+    #[cfg(target_arch = "x86_64")]
+    resume_tsc: Option<u64>,
     #[cfg(target_arch = "x86_64")]
     vendor: CpuVendor,
 }
@@ -530,6 +540,8 @@ impl Vcpu {
             #[cfg(target_arch = "aarch64")]
             mpidr: 0,
             saved_state: None,
+            #[cfg(target_arch = "x86_64")]
+            resume_tsc: None,
             #[cfg(target_arch = "x86_64")]
             vendor: cpu_vendor,
         })
@@ -992,6 +1004,10 @@ impl CpuManager {
                 .set_state(&state)
                 .map_err(|e| Error::VcpuCreate(anyhow!("Could not set the vCPU state {e:?}")))?;
 
+            #[cfg(target_arch = "x86_64")]
+            {
+                vcpu.resume_tsc = state.tsc();
+            }
             vcpu.saved_state = Some(state);
         }
 
@@ -1112,10 +1128,10 @@ impl CpuManager {
         Ok(true)
     }
 
-    /// Re-apply each vCPU's saved TSC (MSR_IA32_TSC) from its restored
-    /// state. Called at resume immediately before the kvm-clock is set so
-    /// the guest TSC and kvm-clock are established within microseconds of
-    /// each other.
+    /// Re-apply each vCPU's saved TSC (MSR_IA32_TSC), from its restored
+    /// state or from the live pause being resumed. Called at resume
+    /// immediately before the kvm-clock is set so the guest TSC and kvm-clock
+    /// are established within microseconds of each other.
     ///
     /// Without this the TSC is written once at VM-construction time (as
     /// part of the full vCPU state) while the kvm-clock is set later, at
@@ -1128,13 +1144,14 @@ impl CpuManager {
     /// hangs starting processes). vCPUs are paused here, so writing the
     /// MSR safely re-bases the offset; writing each vCPU's identical saved
     /// value in one tight pass also lets KVM keep them TSC-synchronized.
+    ///
+    /// The saved values are cleared only once every vCPU is written, so a
+    /// failed resume can be retried without desynchronizing the vCPUs.
     #[cfg(target_arch = "x86_64")]
     pub fn reset_vcpus_tsc(&self) -> Result<()> {
         for vcpu in self.vcpus.iter() {
             let vcpu = vcpu.lock().unwrap();
-            let Some(tsc) = vcpu.saved_state.as_ref().and_then(|state| state.tsc()) else {
-                // No saved state (e.g. a live pause that never snapshotted)
-                // or no TSC MSR captured: nothing to re-base.
+            let Some(tsc) = vcpu.resume_tsc else {
                 continue;
             };
             vcpu.vcpu
@@ -1143,6 +1160,28 @@ impl CpuManager {
                     data: tsc,
                 }])
                 .map_err(Error::VcpuSetTsc)?;
+        }
+        for vcpu in self.vcpus.iter() {
+            vcpu.lock().unwrap().resume_tsc = None;
+        }
+
+        Ok(())
+    }
+
+    /// Read each parked vCPU's TSC for the next resume to write back. The
+    /// guest TSC is the host TSC plus an offset, so without this it keeps
+    /// counting through a pause and the guest's tsc clocksource jumps forward
+    /// by the whole pause once it runs again.
+    #[cfg(all(feature = "kvm", target_arch = "x86_64"))]
+    fn save_vcpus_tsc(&self) -> Result<()> {
+        for vcpu in self.vcpus.iter() {
+            let mut vcpu = vcpu.lock().unwrap();
+            let mut msrs = vec![hypervisor::arch::x86::MsrEntry {
+                index: hypervisor::arch::x86::msr_index::MSR_IA32_TSC,
+                data: 0,
+            }];
+            let read = vcpu.vcpu.get_msrs(&mut msrs).map_err(Error::VcpuGetTsc)?;
+            vcpu.resume_tsc = (read == 1).then_some(msrs[0].data);
         }
 
         Ok(())
@@ -2650,6 +2689,12 @@ impl Pausable for CpuManager {
                     thread::sleep(std::time::Duration::from_millis(1));
                 }
             }
+        }
+
+        #[cfg(all(feature = "kvm", target_arch = "x86_64"))]
+        if matches!(self.hypervisor.hypervisor_type(), HypervisorType::Kvm) {
+            self.save_vcpus_tsc()
+                .map_err(|e| MigratableError::Pause(anyhow!("Could not save vCPU TSC: {e}")))?;
         }
 
         Ok(())
