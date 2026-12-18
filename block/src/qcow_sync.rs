@@ -426,7 +426,7 @@ mod unit_tests {
 
     use super::*;
     use crate::disk_file::{AsyncDiskFile, DiskSize, Resizable};
-    use crate::qcow::{BackingFileConfig, ImageType, QcowFile, RawFile};
+    use crate::qcow::{BackingFileConfig, ImageType, QcowFile, QcowHeader, RawFile};
 
     fn create_disk_with_data(
         file_size: u64,
@@ -481,6 +481,74 @@ mod unit_tests {
         let (user_data, result) = async_io.next_completed_request().unwrap();
         assert_eq!(user_data, 1);
         assert_eq!(result as usize, data.len());
+    }
+
+    const TEST_L1_L2_ADDR_MASK: u64 = 0x00ff_ffff_ffff_fe00;
+    const TEST_CLUSTER_USED_FLAG: u64 = 1 << 63;
+    const TEST_OUT_OF_BOUNDS_CLUSTER: u64 = 0x0000_0001_4000_0000;
+
+    fn qcow_header(file: &std::fs::File) -> QcowHeader {
+        let mut raw = RawFile::new(file.try_clone().unwrap(), false);
+        raw.seek(SeekFrom::Start(0)).unwrap();
+        QcowHeader::new(&mut raw).unwrap()
+    }
+
+    /// Opens a one-cluster image whose first L2 entry is replaced by `l2_entry`.
+    fn create_disk_with_first_l2_entry(l2_entry: u64) -> (TempFile, QcowDiskSync) {
+        use std::os::unix::fs::FileExt;
+
+        let (temp_file, disk) =
+            create_disk_with_data(100 * 1024 * 1024, &[0x5a; 4096], 0, true, false);
+        drop(disk);
+        let file = temp_file.as_file();
+        let mut l1_entry = [0u8; 8];
+        file.read_exact_at(&mut l1_entry, qcow_header(file).l1_table_offset)
+            .unwrap();
+        let l2_table = u64::from_be_bytes(l1_entry) & TEST_L1_L2_ADDR_MASK;
+        file.write_all_at(&l2_entry.to_be_bytes(), l2_table)
+            .unwrap();
+        file.sync_all().unwrap();
+
+        let disk = QcowDiskSync::new(file.try_clone().unwrap(), false, false, true).unwrap();
+        (temp_file, disk)
+    }
+
+    fn assert_l2_entry_rejected(l2_entry: u64) {
+        let (temp_file, disk) = create_disk_with_first_l2_entry(l2_entry);
+        let mut buf = vec![0u8; 512];
+        let iovec = libc::iovec {
+            iov_base: buf.as_mut_ptr() as *mut libc::c_void,
+            iov_len: buf.len(),
+        };
+        match disk.new_async_io(1).unwrap().read_vectored(0, &[iovec], 1) {
+            Err(AsyncIoError::ReadVectored(e)) => assert_eq!(e.raw_os_error(), Some(libc::EIO)),
+            other => panic!("read through L2 entry {l2_entry:#x} was not rejected: {other:?}"),
+        }
+        assert!(qcow_header(temp_file.as_file()).is_corrupt());
+
+        let (temp_file, disk) = create_disk_with_first_l2_entry(l2_entry);
+        let data = vec![0x11u8; 512];
+        let iovec = libc::iovec {
+            iov_base: data.as_ptr() as *mut libc::c_void,
+            iov_len: data.len(),
+        };
+        match disk.new_async_io(1).unwrap().write_vectored(0, &[iovec], 1) {
+            Err(AsyncIoError::WriteVectored(e)) => assert_eq!(e.raw_os_error(), Some(libc::EIO)),
+            other => panic!("write through L2 entry {l2_entry:#x} was not rejected: {other:?}"),
+        }
+        assert!(qcow_header(temp_file.as_file()).is_corrupt());
+    }
+
+    // An L2 entry with only the copied flag set maps a guest cluster onto host
+    // cluster 0, so writes through it would overwrite the image header.
+    #[test]
+    fn test_qcow_sync_rejects_l2_entry_pointing_at_header() {
+        assert_l2_entry_rejected(TEST_CLUSTER_USED_FLAG);
+    }
+
+    #[test]
+    fn test_qcow_sync_rejects_out_of_bounds_l2_entry() {
+        assert_l2_entry_rejected(TEST_CLUSTER_USED_FLAG | TEST_OUT_OF_BOUNDS_CLUSTER);
     }
 
     #[test]
