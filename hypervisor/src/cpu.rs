@@ -299,6 +299,18 @@ pub enum HypervisorCpuError {
     ///
     #[error("Failed to set TSC frequency")]
     SetTscKhz(#[source] anyhow::Error),
+    #[cfg(target_arch = "x86_64")]
+    ///
+    /// Error getting the guest TSC offset
+    ///
+    #[error("Failed to get TSC offset")]
+    GetTscOffset(#[source] anyhow::Error),
+    #[cfg(target_arch = "x86_64")]
+    ///
+    /// Error setting the guest TSC offset
+    ///
+    #[error("Failed to set TSC offset")]
+    SetTscOffset(#[source] anyhow::Error),
     ///
     /// Error reading value at given GPA
     ///
@@ -585,6 +597,20 @@ pub trait Vcpu: Send + Sync {
     ///
     fn set_tsc_khz(&self, _freq: u32) -> Result<()> {
         Ok(())
+    }
+    #[cfg(target_arch = "x86_64")]
+    ///
+    /// Get the guest TSC offset, or None if it cannot be set directly
+    ///
+    fn tsc_offset(&self) -> Result<Option<u64>> {
+        Ok(None)
+    }
+    #[cfg(target_arch = "x86_64")]
+    ///
+    /// Set the guest TSC offset
+    ///
+    fn set_tsc_offset(&self, _offset: u64) -> Result<()> {
+        unimplemented!()
     }
     #[cfg(target_arch = "x86_64")]
     ///
