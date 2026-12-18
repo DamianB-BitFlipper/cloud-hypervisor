@@ -115,7 +115,7 @@ pub use kvm_ioctls::{self, Cap, Kvm, VcpuExit};
 use thiserror::Error;
 use vfio_ioctls::VfioDeviceFd;
 #[cfg(target_arch = "x86_64")]
-use vmm_sys_util::{fam::FamStruct, ioctl_io_nr};
+use vmm_sys_util::{fam::FamStruct, ioctl::ioctl_with_ref, ioctl_io_nr, ioctl_iow_nr};
 #[cfg(feature = "tdx")]
 use vmm_sys_util::{ioctl::ioctl_with_val, ioctl_iowr_nr};
 
@@ -128,6 +128,28 @@ use crate::kvm::x86_64::XsaveStateError;
 
 #[cfg(target_arch = "x86_64")]
 ioctl_io_nr!(KVM_NMI, kvm_bindings::KVMIO, 0x9a);
+// kvm-ioctls wraps the vCPU device attribute ioctls only on aarch64 and riscv64.
+#[cfg(target_arch = "x86_64")]
+ioctl_iow_nr!(
+    KVM_SET_DEVICE_ATTR,
+    kvm_bindings::KVMIO,
+    0xe1,
+    kvm_bindings::kvm_device_attr
+);
+#[cfg(target_arch = "x86_64")]
+ioctl_iow_nr!(
+    KVM_GET_DEVICE_ATTR,
+    kvm_bindings::KVMIO,
+    0xe2,
+    kvm_bindings::kvm_device_attr
+);
+#[cfg(target_arch = "x86_64")]
+ioctl_iow_nr!(
+    KVM_HAS_DEVICE_ATTR,
+    kvm_bindings::KVMIO,
+    0xe3,
+    kvm_bindings::kvm_device_attr
+);
 
 #[cfg(feature = "tdx")]
 const KVM_EXIT_TDX: u32 = 50;
@@ -2945,6 +2967,53 @@ impl cpu::Vcpu for KvmVcpu {
             }
             Ok(v) => Ok(Some(v)),
         }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    ///
+    /// Get the guest TSC offset if the kernel supports KVM_VCPU_TSC_OFFSET
+    ///
+    fn tsc_offset(&self) -> cpu::Result<Option<u64>> {
+        let mut offset: u64 = 0;
+        let attr = kvm_bindings::kvm_device_attr {
+            group: kvm_bindings::KVM_VCPU_TSC_CTRL,
+            attr: u64::from(kvm_bindings::KVM_VCPU_TSC_OFFSET),
+            addr: &mut offset as *mut u64 as u64,
+            flags: 0,
+        };
+        // SAFETY: FFI call on a valid vCPU fd with a valid attribute.
+        if unsafe { ioctl_with_ref(&self.fd, KVM_HAS_DEVICE_ATTR(), &attr) } != 0 {
+            return Ok(None);
+        }
+        // SAFETY: FFI call on a valid vCPU fd. The kernel writes the offset
+        // to `offset`, which outlives the call.
+        if unsafe { ioctl_with_ref(&self.fd, KVM_GET_DEVICE_ATTR(), &attr) } != 0 {
+            return Err(cpu::HypervisorCpuError::GetTscOffset(
+                std::io::Error::last_os_error().into(),
+            ));
+        }
+        Ok(Some(offset))
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    ///
+    /// Set the guest TSC offset (KVM_VCPU_TSC_OFFSET)
+    ///
+    fn set_tsc_offset(&self, offset: u64) -> cpu::Result<()> {
+        let attr = kvm_bindings::kvm_device_attr {
+            group: kvm_bindings::KVM_VCPU_TSC_CTRL,
+            attr: u64::from(kvm_bindings::KVM_VCPU_TSC_OFFSET),
+            addr: &offset as *const u64 as u64,
+            flags: 0,
+        };
+        // SAFETY: FFI call on a valid vCPU fd. The kernel reads the offset
+        // from `offset`, which outlives the call.
+        if unsafe { ioctl_with_ref(&self.fd, KVM_SET_DEVICE_ATTR(), &attr) } != 0 {
+            return Err(cpu::HypervisorCpuError::SetTscOffset(
+                std::io::Error::last_os_error().into(),
+            ));
+        }
+        Ok(())
     }
 
     #[cfg(target_arch = "x86_64")]
