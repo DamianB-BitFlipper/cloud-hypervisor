@@ -3100,6 +3100,16 @@ impl Vm {
     }
 }
 
+impl Vm {
+    fn pause_vcpus_and_devices(&mut self) -> std::result::Result<(), MigratableError> {
+        self.cpu_manager.lock().unwrap().pause()?;
+        self.device_manager.lock().unwrap().pause()?;
+        self.vm
+            .pause()
+            .map_err(|e| MigratableError::Pause(anyhow!("Could not pause the VM: {e}")))
+    }
+}
+
 impl Pausable for Vm {
     fn pause(&mut self) -> std::result::Result<(), MigratableError> {
         event!("vm", "pausing");
@@ -3124,12 +3134,17 @@ impl Pausable for Vm {
             MigratableError::Pause(anyhow!("Error activating pending virtio devices: {e:?}"))
         })?;
 
-        self.cpu_manager.lock().unwrap().pause()?;
-        self.device_manager.lock().unwrap().pause()?;
-
-        self.vm
-            .pause()
-            .map_err(|e| MigratableError::Pause(anyhow!("Could not pause the VM: {e}")))?;
+        // A failed pause must leave the VM running: callers cannot resume a VM
+        // whose state is still Running, so parked vCPUs would stay parked.
+        if let Err(e) = self.pause_vcpus_and_devices() {
+            if let Err(resume_err) = self.device_manager.lock().unwrap().resume() {
+                error!("Could not resume devices after a failed pause: {resume_err:?}");
+            }
+            if let Err(resume_err) = self.cpu_manager.lock().unwrap().resume() {
+                error!("Could not resume vCPUs after a failed pause: {resume_err:?}");
+            }
+            return Err(e);
+        }
 
         self.state = new_state;
 
