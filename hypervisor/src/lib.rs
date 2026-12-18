@@ -160,6 +160,25 @@ impl CpuState {
             _ => None,
         }
     }
+
+    /// Replace the guest TSC (MSR_IA32_TSC) captured in this state, if present.
+    #[cfg_attr(not(feature = "kvm"), allow(unused_variables))]
+    pub fn set_tsc(&mut self, tsc: u64) {
+        match self {
+            #[cfg(feature = "kvm")]
+            CpuState::Kvm(state) => {
+                if let Some(msr) = state
+                    .msrs
+                    .iter_mut()
+                    .find(|msr| msr.index == crate::arch::x86::msr_index::MSR_IA32_TSC)
+                {
+                    msr.data = tsc;
+                }
+            }
+            #[allow(unreachable_patterns)]
+            _ => {}
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]

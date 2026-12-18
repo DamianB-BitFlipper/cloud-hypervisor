@@ -3100,6 +3100,78 @@ impl Vm {
     }
 }
 
+/// How far a failed `Vm::pause` got.
+#[derive(Clone, Copy, PartialEq)]
+enum PauseStage {
+    VcpusParking,
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    VcpusParked,
+    DevicesPausing,
+}
+
+impl Vm {
+    /// Saves the guest TSC and kvm-clock while the vCPUs are parked, back to
+    /// back so both freeze at the same instant.
+    #[cfg(target_arch = "x86_64")]
+    fn save_guest_clocks(&self) -> std::result::Result<hypervisor::ClockData, MigratableError> {
+        // The host cannot set a TDX guest's TSC.
+        #[cfg(feature = "tdx")]
+        let save_tsc = !self.config.lock().unwrap().is_tdx_enabled();
+        #[cfg(not(feature = "tdx"))]
+        let save_tsc = true;
+        if save_tsc {
+            self.cpu_manager
+                .lock()
+                .unwrap()
+                .save_vcpus_tsc()
+                .map_err(|e| MigratableError::Pause(anyhow!("Could not save vCPU TSC: {e:?}")))?;
+        }
+
+        let mut clock = self
+            .vm
+            .get_clock()
+            .map_err(|e| MigratableError::Pause(anyhow!("Could not get VM clock: {e}")))?;
+        clock.reset_flags();
+        Ok(clock)
+    }
+
+    fn pause_devices(&mut self) -> std::result::Result<(), MigratableError> {
+        self.device_manager.lock().unwrap().pause()?;
+        self.vm
+            .pause()
+            .map_err(|e| MigratableError::Pause(anyhow!("Could not pause the VM: {e}")))
+    }
+
+    /// Undoes a pause that failed after the vCPUs started parking, so the VM
+    /// keeps running: a VM whose state is still Running cannot be resumed, so
+    /// parked vCPUs would otherwise stay parked. Returns `error`, or an error
+    /// reporting a degraded VM if the rollback itself failed.
+    fn roll_back_pause(&mut self, error: MigratableError, stage: PauseStage) -> MigratableError {
+        let mut failures = Vec::new();
+        if stage == PauseStage::DevicesPausing
+            && let Err(e) = self.device_manager.lock().unwrap().resume()
+        {
+            failures.push(format!("resuming devices: {e:?}"));
+        }
+        // Only parked vCPUs can be locked without waiting on a running guest.
+        #[cfg(target_arch = "x86_64")]
+        if stage != PauseStage::VcpusParking {
+            self.cpu_manager.lock().unwrap().clear_vcpus_tsc();
+        }
+        if let Err(e) = self.cpu_manager.lock().unwrap().resume() {
+            failures.push(format!("resuming vCPUs: {e:?}"));
+        }
+
+        if failures.is_empty() {
+            return error;
+        }
+        MigratableError::Pause(anyhow!(
+            "{error:?}; rolling back the pause also failed, so the VM may be degraded: {}",
+            failures.join("; ")
+        ))
+    }
+}
+
 impl Pausable for Vm {
     fn pause(&mut self) -> std::result::Result<(), MigratableError> {
         event!("vm", "pausing");
@@ -3108,29 +3180,33 @@ impl Pausable for Vm {
             .valid_transition(new_state)
             .map_err(|e| MigratableError::Pause(anyhow!("Invalid transition: {e:?}")))?;
 
-        #[cfg(target_arch = "x86_64")]
-        {
-            let mut clock = self
-                .vm
-                .get_clock()
-                .map_err(|e| MigratableError::Pause(anyhow!("Could not get VM clock: {e}")))?;
-            clock.reset_flags();
-            self.saved_clock = Some(clock);
-        }
-
         // Before pausing the vCPUs activate any pending virtio devices that might
         // need activation between starting the pause (or e.g. a migration it's part of)
         self.activate_virtio_devices().map_err(|e| {
             MigratableError::Pause(anyhow!("Error activating pending virtio devices: {e:?}"))
         })?;
 
-        self.cpu_manager.lock().unwrap().pause()?;
-        self.device_manager.lock().unwrap().pause()?;
+        let paused = self.cpu_manager.lock().unwrap().pause();
+        if let Err(e) = paused {
+            return Err(self.roll_back_pause(e, PauseStage::VcpusParking));
+        }
 
-        self.vm
-            .pause()
-            .map_err(|e| MigratableError::Pause(anyhow!("Could not pause the VM: {e}")))?;
+        // Saved before the devices drain, so drain time stays out of the guest
+        // clocks.
+        #[cfg(target_arch = "x86_64")]
+        let clock = match self.save_guest_clocks() {
+            Ok(clock) => clock,
+            Err(e) => return Err(self.roll_back_pause(e, PauseStage::VcpusParked)),
+        };
 
+        if let Err(e) = self.pause_devices() {
+            return Err(self.roll_back_pause(e, PauseStage::DevicesPausing));
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            self.saved_clock = Some(clock);
+        }
         self.state = new_state;
 
         event!("vm", "paused");
@@ -3177,6 +3253,10 @@ impl Pausable for Vm {
         }
 
         self.device_manager.lock().unwrap().resume()?;
+        // Not earlier, so a failed resume is retried with the same saved TSCs,
+        // and not later: running vCPUs hold their locks.
+        #[cfg(target_arch = "x86_64")]
+        self.cpu_manager.lock().unwrap().clear_vcpus_tsc();
         self.cpu_manager.lock().unwrap().resume()?;
 
         // And we're back to the Running state.

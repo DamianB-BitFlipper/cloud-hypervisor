@@ -6039,12 +6039,20 @@ impl Pausable for DeviceManager {
     }
 
     fn resume(&mut self) -> result::Result<(), MigratableError> {
-        for (_, device_node) in self.device_tree.lock().unwrap().iter() {
-            if let Some(migratable) = &device_node.migratable {
-                migratable.lock().unwrap().resume()?;
+        // Resume every device even if one fails, so a single failure does not
+        // leave the others paused. The first error is returned.
+        let mut result = Ok(());
+        for (id, device_node) in self.device_tree.lock().unwrap().iter() {
+            if let Some(migratable) = &device_node.migratable
+                && let Err(e) = migratable.lock().unwrap().resume()
+            {
+                error!("Could not resume device {id}: {e:?}");
+                if result.is_ok() {
+                    result = Err(e);
+                }
             }
         }
-        Ok(())
+        result
     }
 }
 
