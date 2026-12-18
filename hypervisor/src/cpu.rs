@@ -610,7 +610,9 @@ pub trait Vcpu: Send + Sync {
     /// Set the guest TSC offset
     ///
     fn set_tsc_offset(&self, _offset: u64) -> Result<()> {
-        unimplemented!()
+        Err(HypervisorCpuError::SetTscOffset(anyhow!(
+            "TSC offset is not supported"
+        )))
     }
     #[cfg(target_arch = "x86_64")]
     ///

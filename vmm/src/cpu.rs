@@ -1202,7 +1202,10 @@ impl CpuManager {
     /// re-running this after a failed resume gives the same result.
     #[cfg(target_arch = "x86_64")]
     pub fn reset_vcpus_tsc(&self) -> Result<()> {
-        let vcpu0 = self.vcpus[0].lock().unwrap();
+        let Some(vcpu0) = self.vcpus.first() else {
+            return Ok(());
+        };
+        let vcpu0 = vcpu0.lock().unwrap();
         let Some(saved) = vcpu0.resume_tsc else {
             return Ok(());
         };
@@ -1220,14 +1223,15 @@ impl CpuManager {
             drop(vcpu0);
             for vcpu in self.vcpus.iter() {
                 let vcpu = vcpu.lock().unwrap();
-                if let Some(ResumeTsc {
+                let Some(ResumeTsc {
                     offset: Some(base), ..
                 }) = vcpu.resume_tsc
-                {
-                    vcpu.vcpu
-                        .set_tsc_offset(base.wrapping_sub(elapsed))
-                        .map_err(Error::VcpuSetTsc)?;
-                }
+                else {
+                    return Err(Error::VcpuTscUnavailable);
+                };
+                vcpu.vcpu
+                    .set_tsc_offset(base.wrapping_sub(elapsed))
+                    .map_err(Error::VcpuSetTsc)?;
             }
             return Ok(());
         }
