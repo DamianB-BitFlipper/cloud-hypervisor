@@ -128,9 +128,13 @@ pub enum Error {
     #[error("Error re-basing vCPU TSC at resume")]
     VcpuSetTsc(#[source] hypervisor::HypervisorCpuError),
 
-    #[cfg(all(feature = "kvm", target_arch = "x86_64"))]
-    #[error("Error reading vCPU TSC at pause")]
+    #[cfg(target_arch = "x86_64")]
+    #[error("Error reading vCPU TSC")]
     VcpuGetTsc(#[source] hypervisor::HypervisorCpuError),
+
+    #[cfg(target_arch = "x86_64")]
+    #[error("vCPU TSC or TSC offset is not accessible")]
+    VcpuTscUnavailable,
 
     #[error("Error spawning vCPU thread")]
     VcpuSpawn(#[source] io::Error),
@@ -496,6 +500,41 @@ macro_rules! round_up {
     };
 }
 
+#[cfg(target_arch = "x86_64")]
+fn read_tsc(vcpu: &dyn hypervisor::Vcpu) -> Result<u64> {
+    let mut msrs = vec![hypervisor::arch::x86::MsrEntry {
+        index: hypervisor::arch::x86::msr_index::MSR_IA32_TSC,
+        data: 0,
+    }];
+    match vcpu.get_msrs(&mut msrs).map_err(Error::VcpuGetTsc)? {
+        1 => Ok(msrs[0].data),
+        _ => Err(Error::VcpuTscUnavailable),
+    }
+}
+
+/// A guest TSC to restore at the next resume.
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy)]
+struct ResumeTsc {
+    tsc: u64,
+    // The vCPU's TSC offset at the time `tsc` was the guest TSC, when KVM
+    // lets it be set directly.
+    offset: Option<u64>,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl ResumeTsc {
+    fn new(vcpu: &dyn hypervisor::Vcpu, tsc: u64) -> Result<Self> {
+        let offset = vcpu.tsc_offset().map_err(Error::VcpuGetTsc)?;
+        Ok(ResumeTsc { tsc, offset })
+    }
+
+    #[cfg(feature = "kvm")]
+    fn read(vcpu: &dyn hypervisor::Vcpu) -> Result<Self> {
+        ResumeTsc::new(vcpu, read_tsc(vcpu)?)
+    }
+}
+
 /// A wrapper around creating and using a kvm-based VCPU.
 pub struct Vcpu {
     // The hypervisor abstracted CPU.
@@ -509,7 +548,7 @@ pub struct Vcpu {
     // resume: a stale value would rewind the guest TSC by everything the guest
     // ran since it was taken.
     #[cfg(target_arch = "x86_64")]
-    resume_tsc: Option<u64>,
+    resume_tsc: Option<ResumeTsc>,
     #[cfg(target_arch = "x86_64")]
     vendor: CpuVendor,
 }
@@ -689,10 +728,17 @@ impl Snapshottable for Vcpu {
     }
 
     fn snapshot(&mut self) -> std::result::Result<Snapshot, MigratableError> {
-        let saved_state = self
+        #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
+        let mut saved_state = self
             .vcpu
             .state()
             .map_err(|e| MigratableError::Snapshot(anyhow!("Could not get vCPU state {e:?}")))?;
+        // The guest TSC kept counting while paused: record the value the
+        // live resume would restore, so a restored VM agrees with it.
+        #[cfg(target_arch = "x86_64")]
+        if let Some(resume) = self.resume_tsc {
+            saved_state.set_tsc(resume.tsc);
+        }
 
         self.saved_state = Some(saved_state.clone());
 
@@ -1006,7 +1052,10 @@ impl CpuManager {
 
             #[cfg(target_arch = "x86_64")]
             {
-                vcpu.resume_tsc = state.tsc();
+                vcpu.resume_tsc = state
+                    .tsc()
+                    .map(|tsc| ResumeTsc::new(vcpu.vcpu.as_ref(), tsc))
+                    .transpose()?;
             }
             vcpu.saved_state = Some(state);
         }
@@ -1141,47 +1190,89 @@ impl CpuManager {
     /// clocksource watchdog then measures the divergence, marks the TSC
     /// unstable, and switches clocksource, which stalls timer- and
     /// spawn-heavy work (a restored guest that passes health checks but
-    /// hangs starting processes). vCPUs are paused here, so writing the
-    /// MSR safely re-bases the offset; writing each vCPU's identical saved
-    /// value in one tight pass also lets KVM keep them TSC-synchronized.
+    /// hangs starting processes).
     ///
-    /// The saved values are cleared only once every vCPU is written, so a
-    /// failed resume can be retried without desynchronizing the vCPUs.
+    /// KVM treats a host TSC write within about one second of the value it
+    /// expects as a vCPU TSC synchronization and keeps the old offset, so an
+    /// MSR write cannot rewind a pause shorter than that. When KVM exposes
+    /// the TSC offset, every vCPU's offset is instead moved back by the guest
+    /// TSC time elapsed since the saved value was taken, measured once on
+    /// vCPU 0: vCPUs keep their relative offsets, and KVM keeps them matched.
+    /// Elapsed time is measured against the offsets saved with the TSC, so
+    /// re-running this after a failed resume gives the same result.
     #[cfg(target_arch = "x86_64")]
     pub fn reset_vcpus_tsc(&self) -> Result<()> {
+        let vcpu0 = self.vcpus[0].lock().unwrap();
+        let Some(saved) = vcpu0.resume_tsc else {
+            return Ok(());
+        };
+        if let Some(base) = saved.offset {
+            let current = vcpu0
+                .vcpu
+                .tsc_offset()
+                .map_err(Error::VcpuGetTsc)?
+                .ok_or(Error::VcpuTscUnavailable)?;
+            let now = read_tsc(vcpu0.vcpu.as_ref())?;
+            let elapsed = now
+                .wrapping_sub(current)
+                .wrapping_add(base)
+                .wrapping_sub(saved.tsc);
+            drop(vcpu0);
+            for vcpu in self.vcpus.iter() {
+                let vcpu = vcpu.lock().unwrap();
+                if let Some(ResumeTsc {
+                    offset: Some(base), ..
+                }) = vcpu.resume_tsc
+                {
+                    vcpu.vcpu
+                        .set_tsc_offset(base.wrapping_sub(elapsed))
+                        .map_err(Error::VcpuSetTsc)?;
+                }
+            }
+            return Ok(());
+        }
+        drop(vcpu0);
+
         for vcpu in self.vcpus.iter() {
             let vcpu = vcpu.lock().unwrap();
-            let Some(tsc) = vcpu.resume_tsc else {
+            let Some(saved) = vcpu.resume_tsc else {
                 continue;
             };
-            vcpu.vcpu
+            let written = vcpu
+                .vcpu
                 .set_msrs(&[hypervisor::arch::x86::MsrEntry {
                     index: hypervisor::arch::x86::msr_index::MSR_IA32_TSC,
-                    data: tsc,
+                    data: saved.tsc,
                 }])
                 .map_err(Error::VcpuSetTsc)?;
-        }
-        for vcpu in self.vcpus.iter() {
-            vcpu.lock().unwrap().resume_tsc = None;
+            if written != 1 {
+                return Err(Error::VcpuTscUnavailable);
+            }
         }
 
         Ok(())
     }
 
-    /// Read each parked vCPU's TSC for the next resume to write back. The
+    /// Drops the saved TSCs once the VM runs again or a pause is rolled back.
+    #[cfg(target_arch = "x86_64")]
+    pub fn clear_vcpus_tsc(&self) {
+        for vcpu in self.vcpus.iter() {
+            vcpu.lock().unwrap().resume_tsc = None;
+        }
+    }
+
+    /// Read each parked vCPU's TSC for the next resume to restore. The
     /// guest TSC is the host TSC plus an offset, so without this it keeps
     /// counting through a pause and the guest's tsc clocksource jumps forward
-    /// by the whole pause once it runs again.
-    #[cfg(all(feature = "kvm", target_arch = "x86_64"))]
-    fn save_vcpus_tsc(&self) -> Result<()> {
-        for vcpu in self.vcpus.iter() {
-            let mut vcpu = vcpu.lock().unwrap();
-            let mut msrs = vec![hypervisor::arch::x86::MsrEntry {
-                index: hypervisor::arch::x86::msr_index::MSR_IA32_TSC,
-                data: 0,
-            }];
-            let read = vcpu.vcpu.get_msrs(&mut msrs).map_err(Error::VcpuGetTsc)?;
-            vcpu.resume_tsc = (read == 1).then_some(msrs[0].data);
+    /// by the whole pause once it runs again. vCPUs must be parked.
+    #[cfg(target_arch = "x86_64")]
+    pub fn save_vcpus_tsc(&self) -> Result<()> {
+        #[cfg(feature = "kvm")]
+        if matches!(self.hypervisor.hypervisor_type(), HypervisorType::Kvm) {
+            for vcpu in self.vcpus.iter() {
+                let mut vcpu = vcpu.lock().unwrap();
+                vcpu.resume_tsc = Some(ResumeTsc::read(vcpu.vcpu.as_ref())?);
+            }
         }
 
         Ok(())
@@ -2689,12 +2780,6 @@ impl Pausable for CpuManager {
                     thread::sleep(std::time::Duration::from_millis(1));
                 }
             }
-        }
-
-        #[cfg(all(feature = "kvm", target_arch = "x86_64"))]
-        if matches!(self.hypervisor.hypervisor_type(), HypervisorType::Kvm) {
-            self.save_vcpus_tsc()
-                .map_err(|e| MigratableError::Pause(anyhow!("Could not save vCPU TSC: {e}")))?;
         }
 
         Ok(())
