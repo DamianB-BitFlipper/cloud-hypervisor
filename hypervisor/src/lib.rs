@@ -162,6 +162,7 @@ impl CpuState {
     }
 
     /// Replace the guest TSC (MSR_IA32_TSC) captured in this state, if present.
+    #[cfg_attr(not(feature = "kvm"), allow(unused_variables))]
     pub fn set_tsc(&mut self, tsc: u64) {
         match self {
             #[cfg(feature = "kvm")]

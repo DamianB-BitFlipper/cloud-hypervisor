@@ -3101,7 +3101,7 @@ impl Vm {
 }
 
 /// How far a failed `Vm::pause` got.
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 enum PauseStage {
     VcpusParking,
     #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
